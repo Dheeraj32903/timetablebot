@@ -31,5 +31,12 @@ RUN mkdir -p /app/data
 # Copy application source code
 COPY . .
 
+# Expose cloud health check port (overrideable via PORT env var)
+ENV PORT=8000
+EXPOSE 8000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD curl -fsS "http://127.0.0.1:${PORT}/health" || exit 1
+
 # Run the telegram bot
 CMD ["python", "bot.py"]

@@ -10,6 +10,16 @@ import config
 
 # Course Code to Full Course Name Catalog.
 COURSE_CATALOG = {
+    # 2026-2027 Even Sem (academicyear=29, semesterid=2)
+    "24CS3207": "Quantum Computing",
+    "24CND3303": "Advanced DevOps, Observability and Reliability Engineering (DORS)",
+    "24CND3202": "Cloud-Native Architecture and Infrastructure as Code (CNAI)",
+    "24SDCS04A": "Web3 with Blockchain",
+    "24CS3206": "Theory of Computation",
+    "24CS04EF": "Mobile Application Development",
+    "24GMI3303": "Reinforcement Learning",
+    "24GMI3202": "Engineering Large Language Model Systems",
+    # Previous semester courses (kept for backward compatibility)
     "24CC3014": "AWS Certified Solutions Architect - Associate (SAA-C03)",
     "24CND3101": "Cloud-Native App Dev & Container Orchestration (CNAD)",
     "24CI3201": "Adaptive Software Engineering",
@@ -20,16 +30,182 @@ COURSE_CATALOG = {
     "24SDCS03A": "SOA Programming and Microservices",
 }
 
+# Runtime cache populated dynamically from ERP course handouts for any student/elective.
+DYNAMIC_COURSE_CATALOG: dict[str, str] = {}
 
-def _get_course_title(raw_code: str) -> Optional[str]:
-    """Resolve a raw course code (e.g. '24GMI3202HF-P' or '24SDCS03A-L') to its human-readable title."""
-    c = raw_code.strip()
-    # Strip suffixes like -P, -L, -S, -T, -PR, -PROJ, -I, -V
-    cleaned = re.sub(r"[-_\s]+(?:L|P|S|T|PR|PROJ|I|V|Lecture|Lab|Practical|Skill|Tutorial)$", "", c, flags=re.IGNORECASE).strip()
+_MINOR_TITLE_WORDS = {"a", "an", "and", "as", "at", "by", "for", "in", "of", "on", "or", "the", "to", "via", "with"}
+_UPPERCASE_ACRONYMS = {
+    "AWS", "SOA", "AI", "ML", "DL", "AIML", "LLM", "LLMS", "NLP", "IOT", "IIOT",
+    "UI", "UX", "API", "APIS", "SQL", "DBMS", "RDBMS", "OS", "CN", "SE", "VLSI",
+    "CAD", "CAM", "CRT", "DORS", "CNAI", "CNAD", "SRE", "CI", "CD", "CICD", "IP",
+    "TCP", "HTTP", "REST", "ERP", "CRM", "AR", "VR", "XR", "3D", "2D",
+    "II", "III", "IV", "VI", "VII", "VIII", "IT", "CS", "CSE", "ECE", "EEE",
+}
+_MIXED_CASE_TOKENS = {
+    "DEVOPS": "DevOps",
+    "DEVSECOPS": "DevSecOps",
+    "MLOPS": "MLOps",
+    "AIOPS": "AIOps",
+    "NOSQL": "NoSQL",
+    "WEB3": "Web3",
+    "NODEJS": "NodeJS",
+    "REACTJS": "ReactJS",
+    "IOT": "IoT",
+}
+_COURSE_SUFFIX_RE = re.compile(
+    r"[-_\s]+(?:L|P|S|T|PR|PROJ|I|V|Lecture|Lab|Practical|Skill|Tutorial)$",
+    re.IGNORECASE,
+)
 
-    for code, title in COURSE_CATALOG.items():
-        if code.upper() == cleaned.upper() or code.upper() == c.upper():
-            return title
+
+def strip_course_type_suffix(raw_code: str) -> str:
+    """Strip trailing class-type suffix (e.g. '-L', '-P', '-S', '-T') from a course code."""
+    return _COURSE_SUFFIX_RE.sub("", raw_code.strip()).strip()
+
+
+def format_erp_course_title(raw_title: str) -> str:
+    """Convert an ALL-CAPS ERP course description into readable title case while preserving acronyms."""
+    cleaned = _clean_text(raw_title)
+    if not cleaned:
+        return ""
+    if cleaned != cleaned.upper():
+        return cleaned
+
+    tokens = re.findall(r"[A-Za-z0-9]+|[^A-Za-z0-9]+", cleaned)
+    word_indices = [idx for idx, tok in enumerate(tokens) if re.fullmatch(r"[A-Za-z0-9]+", tok)]
+    if not word_indices:
+        return cleaned
+
+    first_word_idx = word_indices[0]
+    last_word_idx = word_indices[-1]
+    out: List[str] = []
+
+    for idx, tok in enumerate(tokens):
+        if not re.fullmatch(r"[A-Za-z0-9]+", tok):
+            out.append(tok)
+            continue
+
+        upper = tok.upper()
+        lower = tok.lower()
+        prev_sep = tokens[idx - 1].strip() if idx > 0 else ""
+        next_sep = tokens[idx + 1].strip() if idx + 1 < len(tokens) else ""
+        is_paren_acronym = (
+            prev_sep == "("
+            and next_sep == ")"
+            and 2 <= len(tok) <= 5
+            and lower not in {"lab", "part", "core", "term", "mini", "open"}
+        )
+
+        if upper in _MIXED_CASE_TOKENS:
+            out.append(_MIXED_CASE_TOKENS[upper])
+        elif upper in _UPPERCASE_ACRONYMS or is_paren_acronym:
+            out.append(upper)
+        elif (
+            lower in _MINOR_TITLE_WORDS
+            and idx not in (first_word_idx, last_word_idx)
+            and prev_sep not in {":", "("}
+        ):
+            out.append(lower)
+        else:
+            out.append(lower.capitalize())
+
+    return "".join(out)
+
+
+def register_course_titles(mapping: dict[str, str]) -> int:
+    """Register course code -> title mappings fetched from ERP without overriding curated titles."""
+    curated_upper = {k.upper() for k in COURSE_CATALOG}
+    added = 0
+    for raw_code, raw_title in (mapping or {}).items():
+        base_code = strip_course_type_suffix(raw_code).upper()
+        title = format_erp_course_title(raw_title)
+        if not base_code or not title or base_code in curated_upper:
+            continue
+        if DYNAMIC_COURSE_CATALOG.get(base_code) != title:
+            DYNAMIC_COURSE_CATALOG[base_code] = title
+            added += 1
+    return added
+
+
+def parse_course_catalog_html(html: str) -> dict[str, str]:
+    """Extract {course_code: formatted_course_title} from ERP's student course handouts page."""
+    if not html:
+        return {}
+    soup = BeautifulSoup(html, "lxml")
+    catalog: dict[str, str] = {}
+
+    for tbl in soup.find_all("table"):
+        rows = tbl.find_all("tr")
+        if len(rows) < 2:
+            continue
+        headers = [_clean_text(c.get_text(" ", strip=True)).lower() for c in rows[0].find_all(["th", "td"])]
+        code_idx = next((i for i, h in enumerate(headers) if "coursecode" in h or h == "code" or "course code" in h), None)
+        desc_idx = next((i for i, h in enumerate(headers) if "coursedesc" in h or "course name" in h or "course title" in h or "description" in h), None)
+        if code_idx is None or desc_idx is None:
+            continue
+
+        for tr in rows[1:]:
+            cols = [_clean_text(c.get_text(" ", strip=True)) for c in tr.find_all("td")]
+            if max(code_idx, desc_idx) >= len(cols):
+                continue
+            code = strip_course_type_suffix(cols[code_idx]).upper()
+            title = format_erp_course_title(cols[desc_idx])
+            if code and title:
+                catalog[code] = title
+
+    return catalog
+
+
+def extract_base_course_codes(html: str) -> set[str]:
+    """Extract all unique base course codes (e.g. '24CS3207') present in a timetable HTML page."""
+    if not html:
+        return set()
+    soup = BeautifulSoup(html, "lxml")
+    for tag in soup(["script", "style", "nav", "header", "footer"]):
+        tag.decompose()
+    tables = soup.find_all("table")
+    if not tables:
+        return set()
+
+    best_table = max(tables, key=lambda t: len(t.find_all(["td", "th"])))
+    grid = _parse_table_to_grid(best_table)
+    if not grid:
+        return set()
+
+    _, data_indices = _find_header_and_data_rows(grid)
+    codes: set[str] = set()
+    for r in data_indices:
+        row = grid[r]
+        if not row or not _is_day_name(row[0]):
+            continue
+        for cell in row[1:]:
+            parsed = _parse_period_cell(cell)
+            subj = parsed.get("subject", "")
+            if subj:
+                base = strip_course_type_suffix(subj).upper()
+                if base:
+                    codes.add(base)
+    return codes
+
+
+def find_unknown_course_codes(html: str) -> set[str]:
+    """Return base course codes in timetable HTML not yet in COURSE_CATALOG or DYNAMIC_COURSE_CATALOG."""
+    known = {k.upper() for k in COURSE_CATALOG} | {k.upper() for k in DYNAMIC_COURSE_CATALOG}
+    return {code for code in extract_base_course_codes(html) if code not in known}
+
+
+def _get_course_title(raw_code: str, extra_catalog: Optional[dict[str, str]] = None) -> Optional[str]:
+    """Resolve a raw course code (e.g. '24CS3207-L' or '24SDCS04A-S') to its human-readable title."""
+    c = raw_code.strip().upper()
+    cleaned = strip_course_type_suffix(raw_code).upper()
+
+    for catalog in (extra_catalog, COURSE_CATALOG, DYNAMIC_COURSE_CATALOG):
+        if not catalog:
+            continue
+        for code, title in catalog.items():
+            code_u = code.upper()
+            if code_u == cleaned or code_u == c:
+                return title
     return None
 
 
@@ -387,16 +563,14 @@ def _format_day(day: str, periods: List[str], header: List[str]) -> str:
 
     if not blocks:
         return (
-            f"📅 <b>{full_day_name} SCHEDULE</b>\n"
-            f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"🏖️ <i>No classes scheduled! Free day.</i>"
+            f"📅 <b>{full_day_name}</b>\n"
+            f"<blockquote>🏖️ <i>No classes scheduled</i></blockquote>"
         )
 
     count_str = f"{len(blocks)} {'Class' if len(blocks) == 1 else 'Classes'}"
     body = "\n\n".join(blocks)
     return (
-        f"📅 <b>{full_day_name} SCHEDULE</b>  •  <code>{count_str}</code>\n"
-        f"━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        f"📅 <b>{full_day_name}</b>  ·  <code>{count_str}</code>\n\n"
         f"{body}"
     )
 
@@ -566,21 +740,18 @@ def get_timetable_messages(html: str, day_filter: Optional[str] = None, max_leng
             normalized_filter = _normalize_day_name(day_filter)
             full_name = _DAY_FULL_NAMES.get(normalized_filter, day_filter).upper()
             return [(
-                f"📅 <b>{full_name} SCHEDULE</b>\n"
-                f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"🏖️ <i>No classes scheduled! Free day.</i>"
+                f"📅 <b>{full_name}</b>\n"
+                f"<blockquote>🏖️ <i>No classes scheduled</i></blockquote>"
             )]
         return [(
             "📅 <b>ACADEMIC SCHEDULE</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━━━\n"
-            "🏖️ <i>No classes scheduled yet.</i>\n\n"
-            "<i>(Once course registration is complete in ERP, your schedule will appear here automatically.)</i>"
+            "<blockquote>🏖️ <i>No classes scheduled yet.</i></blockquote>"
         )]
 
     messages: List[str] = []
     current_chunk: List[str] = []
     current_len = 0
-    divider = "\n\n━━━━━━━━━━━━━━━━━━━━━━\n\n"
+    divider = "\n\n"
     divider_len = len(divider)
 
     for _, day_text in sections:

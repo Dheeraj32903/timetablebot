@@ -55,8 +55,8 @@ ERP_TIMETABLE_REFERER_URL = os.getenv(
     "https://newerp.kluniversity.in/index.php?r=timetables%2Funiversitymasteracademictimetableview%2Findexstudentindisearch",
 )
 
-ERP_ACADEMIC_YEAR = os.getenv("ERP_ACADEMIC_YEAR", "").strip()
-ERP_SEMESTER_ID = os.getenv("ERP_SEMESTER_ID", "").strip()
+ERP_ACADEMIC_YEAR = os.getenv("ERP_ACADEMIC_YEAR", "29").strip() or "29"
+ERP_SEMESTER_ID = os.getenv("ERP_SEMESTER_ID", "2").strip() or "2"
 
 ERP_USER_AGENT = os.getenv(
     "ERP_USER_AGENT",
@@ -72,9 +72,8 @@ ERP_PASSWORD = os.getenv("ERP_PASSWORD", "")
 CREDENTIALS_ENCRYPTION_KEY = os.getenv("CREDENTIALS_ENCRYPTION_KEY", "")
 
 # Daily automatic morning timetable message time (IST, 24-hour format).
-# Defaults to 06:45 AM IST (Warmup pre-fetch starts at 06:30 AM IST).
-MORNING_TIMETABLE_HOUR = int(os.getenv("MORNING_TIMETABLE_HOUR", "6"))
-MORNING_TIMETABLE_MINUTE = int(os.getenv("MORNING_TIMETABLE_MINUTE", "45"))
+MORNING_TIMETABLE_HOUR = int(os.getenv("MORNING_TIMETABLE_HOUR", "7"))
+MORNING_TIMETABLE_MINUTE = int(os.getenv("MORNING_TIMETABLE_MINUTE", "0"))
 
 # Maximum number of automated login retry attempts for CAPTCHA solving.
 # Paced with backoff and jitter to prevent hammering ERP servers.

@@ -1,12 +1,9 @@
 import asyncio
 import html as html_lib
 import logging
-import random
 import re
 import time
 from datetime import datetime, time as dt_time
-
-from pathlib import Path
 from typing import Optional, Tuple
 
 from telegram import (
@@ -18,6 +15,7 @@ from telegram import (
     Update,
 )
 from telegram.constants import ChatAction, ChatMemberStatus
+from telegram.error import NetworkError, TimedOut
 from telegram.ext import (
     AIORateLimiter,
     Application,
@@ -40,20 +38,19 @@ import storage
 from erp.session import perform_login, fetch_timetable_html, load_session, warm_active_sessions
 from erp.client import auto_login, reset_user_client
 from parser.timetable import (
-    format_timetable_for_telegram,
     get_timetable_messages,
     _today_day_name,
-    _normalize_day_name,
     resolve_day_name,
 )
 from lms.client import LMSClient
 from lms.service import LMSService
 from outpass_ui import (
     outpass_command,
+    start_outpass_wizard,
     handle_outpass_callback,
     handle_outpass_text_reason,
 )
-from workload import workload_manager, Job, JobMetrics
+from workload import workload_manager
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -69,11 +66,8 @@ STATE_WAITING_LMS_PASSWORD = "waiting_lms_password"
 
 BOT_VERSION = "5.3.1"
 
-# Daily automatic timetable message job names.
+# Daily automatic morning timetable message job name.
 MORNING_TIMETABLE_JOB_NAME = "morning_timetable"
-MORNING_PREFETCH_JOB_NAME = "morning_prefetch"
-LMS_ALERTS_JOB_NAME = "lms_alerts_checker"
-_morning_cache: dict[int, str] = {}
 
 
 
@@ -135,7 +129,7 @@ def _clean_display_name(raw_name: str) -> str:
 
 
 def _build_dashboard_payload(user_id: int, first_name: str = "Student") -> Tuple[str, Optional[InlineKeyboardMarkup]]:
-    """Generate a clean, simple student hub dashboard card without inline buttons."""
+    """Generate a compact student hub dashboard card with styled quick-action buttons."""
     saved_erp = credentials.load_user_credentials(user_id)
     saved_lms = credentials.load_user_lms_credentials(user_id)
     erp_session = load_session(user_id=user_id)
@@ -150,36 +144,19 @@ def _build_dashboard_payload(user_id: int, first_name: str = "Student") -> Tuple
         if m:
             student_id = m.group(0)
 
-    id_line = f"<b>Student ID:</b> <code>{html_lib.escape(student_id)}</code>\n" if student_id else ""
+    erp_badge = "🟢 Active" if (saved_erp and erp_session and erp_session.get("cookies")) else ("🟡 Saved" if saved_erp else "🔴 Disconnected")
+    lms_badge = "🟢 Connected" if saved_lms else "⚪ Off"
+    morning_badge = f"🔔 {config.MORNING_TIMETABLE_HOUR:02d}:{config.MORNING_TIMETABLE_MINUTE:02d} IST" if morning_on else "🔕 Off"
 
-    # ERP status badge
-    if saved_erp and erp_session and erp_session.get("cookies"):
-        erp_badge = "🟢 <b>Active</b>"
-    elif saved_erp:
-        erp_badge = "🟡 <b>Stored</b>"
-    else:
-        erp_badge = "🔴 <b>Not Connected</b> (/login)"
-
-    # LMS status badge
-    if saved_lms:
-        lms_badge = "🟢 <b>Connected</b>"
-    else:
-        lms_badge = "⚪ <b>Not Connected</b> (/lms_login)"
-
-    # Morning alert badge
-    if morning_on:
-        morning_badge = f"🔔 <b>Enabled</b> (Daily {config.MORNING_TIMETABLE_HOUR:02d}:{config.MORNING_TIMETABLE_MINUTE:02d} IST)"
-    else:
-        morning_badge = "🔕 <b>Disabled</b>"
+    header = f"✨ <b>{name_escaped}</b>"
+    if student_id:
+        header += f"  ·  <code>{html_lib.escape(student_id)}</code>"
 
     text = (
-        f"<b>Welcome, {name_escaped}</b>\n"
-        f"<i>KL University Student Hub</i>\n\n"
-        f"{id_line}"
-        f"• <b>ERP Schedule:</b> {erp_badge}\n"
-        f"• <b>Moodle LMS:</b> {lms_badge}\n"
-        f"• <b>Morning Dispatch:</b> {morning_badge}\n\n"
-        f"<i>Use the <b>Menu</b> button below to access all commands and services.</i>"
+        f"{header}\n\n"
+        f"<blockquote>🏫 <b>ERP:</b> {erp_badge}\n"
+        f"📚 <b>LMS:</b> {lms_badge}\n"
+        f"⏰ <b>Morning:</b> {morning_badge}</blockquote>"
     )
 
     return text, None
@@ -545,7 +522,7 @@ async def _send_lms_pending_tasks(
     message_to_edit=None,
     force_refresh: bool = False,
 ) -> None:
-    """Fetch pending tasks from LMS and display the interactive card (with multi-part chunking if tasks exceed limit)."""
+    """Fetch pending tasks from LMS and display clean text view (with multi-part chunking)."""
     try:
         tasks = await LMSService.fetch_all_pending_tasks(user_id, force_refresh=force_refresh)
         _, student_name = await LMSService.get_authenticated_client(user_id)
@@ -566,9 +543,9 @@ async def _send_lms_pending_tasks(
         first_text = messages[0] if messages else "<b>All Caught Up</b>"
 
         if message_to_edit:
-            await message_to_edit.edit_text(
+            await security.edit_or_reply_text(
+                message_to_edit,
                 first_text,
-                parse_mode="HTML",
                 reply_markup=None,
                 disable_web_page_preview=True,
             )
@@ -580,7 +557,6 @@ async def _send_lms_pending_tasks(
                 disable_web_page_preview=True,
             )
 
-        # Dispatch any subsequent overflow chunks to prevent 4096 character errors
         for extra_text in messages[1:]:
             try:
                 await context.bot.send_message(
@@ -599,7 +575,7 @@ async def _send_lms_pending_tasks(
             "If your LMS password changed, please run /lms_login to reconnect."
         )
         if message_to_edit:
-            await message_to_edit.edit_text(err_msg, parse_mode="HTML")
+            await security.edit_or_reply_text(message_to_edit, err_msg)
         else:
             await update.effective_message.reply_text(err_msg, parse_mode="HTML")
 
@@ -632,12 +608,8 @@ async def submissions(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             )
             return
 
-        # Instant UX feedback within 50ms
         if update.effective_chat:
-            try:
-                await context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.TYPING)
-            except Exception:
-                pass
+            security.send_typing_background(context.bot, update.effective_chat.id, ChatAction.TYPING)
 
         status_msg = await update.message.reply_text("⚡ <i>Fetching live LMS submissions...</i>", parse_mode="HTML")
         await workload_manager.submit_coalesced_job(
@@ -694,7 +666,7 @@ async def lms_logout(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 async def handle_lms_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle inline button clicks on the LMS card view."""
     query = update.callback_query
-    await query.answer()
+    security.ack_callback_background(query)
 
     data = query.data
     user = update.effective_user
@@ -702,7 +674,7 @@ async def handle_lms_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
 
     if data == "lms:refresh":
-        await query.edit_message_text("🔄 <i>Refreshing pending tasks from LMS...</i>", parse_mode="HTML")
+        await security.edit_or_reply_text(query.message, "🔄 <i>Refreshing pending tasks from LMS...</i>")
         await workload_manager.submit_job(
             workload_manager.lms_queue,
             user.id,
@@ -718,14 +690,14 @@ async def handle_lms_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
     elif data == "lms:logout":
         credentials.delete_user_lms_credentials(user.id)
         LMSService.invalidate_user_cache(user.id)
-        await query.edit_message_text(
+        await security.edit_or_reply_text(
+            query.message,
             "✅ <b>LMS Disconnected.</b>\nYour LMS credentials have been removed. Use /lms_login to reconnect anytime.",
-            parse_mode="HTML",
         )
     elif data == "lms:cancel_login":
         context.user_data.pop("login_state", None)
         context.user_data.pop("lms_username", None)
-        await query.edit_message_text("❌ <b>LMS connection cancelled.</b>", parse_mode="HTML")
+        await security.edit_or_reply_text(query.message, "❌ <b>LMS connection cancelled.</b>")
 
 
 async def check_lms_deadlines_and_new_tasks(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -866,17 +838,9 @@ async def timetable(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not uid:
         return
 
-    # Instant UX feedback within 50ms
-    if update.effective_chat:
-        try:
-            await context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.TYPING)
-        except Exception:
-            pass
-
-    status_msg = await update.message.reply_text("⚡ <i>Fetching live data from ERP...</i>", parse_mode="HTML")
-
-    try:
-        html = await workload_manager.submit_coalesced_job(
+    # Start ERP live fetch + instant feedback concurrently
+    fetch_task = asyncio.create_task(
+        workload_manager.submit_coalesced_job(
             (uid, "timetable"),
             workload_manager.timetable_queue,
             uid,
@@ -885,43 +849,46 @@ async def timetable(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             _fetch_live_timetable_job,
             uid,
         )
+    )
+    if update.effective_chat:
+        security.send_typing_background(context.bot, update.effective_chat.id, ChatAction.TYPING)
 
-        context.user_data["last_timetable_html"] = html
-        context.user_data["last_timetable_time"] = time.time()
+    status_msg = None
+    try:
+        status_msg = await update.message.reply_text("⚡ <i>Fetching live data from ERP...</i>", parse_mode="HTML")
+    except Exception as send_exc:
+        logger.warning("Failed sending timetable placeholder: %s", send_exc)
+
+    try:
+        html = await fetch_task
 
         messages = get_timetable_messages(html, day_filter=day)
         if not messages:
-            await status_msg.edit_text("⚠️ <i>Could not extract timetable. Please check in ERP.</i>", parse_mode="HTML")
+            msg_text = "⚠️ <i>Could not extract timetable. Please check in ERP.</i>"
+            await (status_msg.edit_text(msg_text, parse_mode="HTML") if status_msg else update.message.reply_text(msg_text, parse_mode="HTML"))
             return
 
         kb = get_timetable_keyboard(day)
-        await status_msg.edit_text(
-            messages[0],
-            parse_mode="HTML",
-            reply_markup=kb,
-        )
+        if status_msg:
+            await status_msg.edit_text(messages[0], parse_mode="HTML", reply_markup=kb)
+        else:
+            await update.message.reply_text(messages[0], parse_mode="HTML", reply_markup=kb)
         for extra_msg in messages[1:]:
             await update.message.reply_text(extra_msg, parse_mode="HTML")
 
     except Exception as exc:
         err_msg = str(exc)
         if "No active ERP session" in err_msg:
-            await status_msg.edit_text(
-                "⚠️ <b>No active ERP session.</b>\nPlease log in using /login first to fetch your live timetable.",
-                parse_mode="HTML",
-            )
+            text_err = "⚠️ <b>No active ERP session.</b>\nPlease log in using /login first to fetch your live timetable."
         elif "Server is busy" in err_msg:
-            await status_msg.edit_text(
-                "⏳ <b>Server is busy.</b>\nToo many requests in queue. Please try again in a few moments.",
-                parse_mode="HTML",
-            )
+            text_err = "⏳ <b>Server is busy.</b>\nToo many requests in queue. Please try again in a few moments."
         else:
             logger.exception("Failed to fetch timetable")
-            await status_msg.edit_text(
-                "⚠️ <b>Unable to fetch live timetable from ERP.</b>\n"
-                "Please check directly in the ERP portal or try again later.",
-                parse_mode="HTML",
-            )
+            text_err = "⚠️ <b>Unable to fetch live timetable from ERP.</b>\nPlease check directly in the ERP portal or try again later."
+        if status_msg:
+            await status_msg.edit_text(text_err, parse_mode="HTML")
+        else:
+            await update.message.reply_text(text_err, parse_mode="HTML")
 
 
 async def week(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -934,17 +901,8 @@ async def week(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not uid:
         return
 
-    # Instant UX feedback within 50ms
-    if update.effective_chat:
-        try:
-            await context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.TYPING)
-        except Exception:
-            pass
-
-    status_msg = await update.message.reply_text("⚡ <i>Fetching live week timetable from ERP...</i>", parse_mode="HTML")
-
-    try:
-        html = await workload_manager.submit_coalesced_job(
+    fetch_task = asyncio.create_task(
+        workload_manager.submit_coalesced_job(
             (uid, "week_timetable"),
             workload_manager.timetable_queue,
             uid,
@@ -953,42 +911,45 @@ async def week(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             _fetch_live_timetable_job,
             uid,
         )
+    )
+    if update.effective_chat:
+        security.send_typing_background(context.bot, update.effective_chat.id, ChatAction.TYPING)
 
-        context.user_data["last_timetable_html"] = html
-        context.user_data["last_timetable_time"] = time.time()
+    status_msg = None
+    try:
+        status_msg = await update.message.reply_text("⚡ <i>Fetching live week timetable from ERP...</i>", parse_mode="HTML")
+    except Exception as send_exc:
+        logger.warning("Failed sending week placeholder: %s", send_exc)
+
+    try:
+        html = await fetch_task
 
         messages = get_timetable_messages(html)
         if not messages:
-            await status_msg.edit_text("⚠️ <i>Could not extract timetable. Please check in ERP.</i>", parse_mode="HTML")
+            msg_text = "⚠️ <i>Could not extract timetable. Please check in ERP.</i>"
+            await (status_msg.edit_text(msg_text, parse_mode="HTML") if status_msg else update.message.reply_text(msg_text, parse_mode="HTML"))
             return
 
-        await status_msg.edit_text(
-            messages[0],
-            parse_mode="HTML",
-            reply_markup=None,
-        )
+        if status_msg:
+            await status_msg.edit_text(messages[0], parse_mode="HTML", reply_markup=None)
+        else:
+            await update.message.reply_text(messages[0], parse_mode="HTML", reply_markup=None)
         for extra_msg in messages[1:]:
             await update.message.reply_text(extra_msg, parse_mode="HTML")
 
     except Exception as exc:
         err_msg = str(exc)
         if "No active ERP session" in err_msg:
-            await status_msg.edit_text(
-                "⚠️ <b>No active ERP session.</b>\nPlease log in using /login first to fetch your live timetable.",
-                parse_mode="HTML",
-            )
+            text_err = "⚠️ <b>No active ERP session.</b>\nPlease log in using /login first to fetch your live timetable."
         elif "Server is busy" in err_msg:
-            await status_msg.edit_text(
-                "⏳ <b>Server is busy.</b>\nToo many requests in queue. Please try again in a few moments.",
-                parse_mode="HTML",
-            )
+            text_err = "⏳ <b>Server is busy.</b>\nToo many requests in queue. Please try again in a few moments."
         else:
             logger.exception("Failed to fetch week timetable")
-            await status_msg.edit_text(
-                "⚠️ <b>Unable to fetch live timetable from ERP.</b>\n"
-                "Please check directly in the ERP portal or try again later.",
-                parse_mode="HTML",
-            )
+            text_err = "⚠️ <b>Unable to fetch live timetable from ERP.</b>\nPlease check directly in the ERP portal or try again later."
+        if status_msg:
+            await status_msg.edit_text(text_err, parse_mode="HTML")
+        else:
+            await update.message.reply_text(text_err, parse_mode="HTML")
 
 
 async def logout(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1006,8 +967,6 @@ async def logout(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             if not storage.get_all_morning_users() and context.job_queue:
                 for job in context.job_queue.get_jobs_by_name(MORNING_TIMETABLE_JOB_NAME):
                     job.schedule_removal()
-                for job in context.job_queue.get_jobs_by_name(MORNING_PREFETCH_JOB_NAME):
-                    job.schedule_removal()
         except Exception as exc:
             logger.error("Error during logout for %s: %s", uid, exc)
 
@@ -1018,71 +977,20 @@ async def logout(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
 
-async def _prefetch_user_job(uid: int, saved_creds: dict, metric=None) -> Optional[str]:
-    """Prefetch job for a single morning user: fetches live from ERP, saves to RAM and MongoDB."""
+async def _fetch_live_morning_timetable(uid: int, saved_creds: dict, metric=None) -> Optional[str]:
+    """Fetch live timetable from ERP for morning alert (re-authenticating if session expired)."""
     try:
-        try:
-            html = await fetch_timetable_html(user_id=uid)
-        except Exception:
-            await perform_login(saved_creds["username"], saved_creds["password"], user_id=uid, max_retries=3)
-            html = await fetch_timetable_html(user_id=uid)
-
-        if html:
-            _morning_cache[uid] = html
-            storage.save_morning_cache(uid, html)
-            logger.info("Morning prefetch successful for user %s", uid)
-            return html
-    except Exception as exc:
-        logger.warning("Morning prefetch failed for user %s: %s", uid, exc)
-    return None
-
-
-async def _prefetch_morning_timetables(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Bounded concurrent morning prefetch (starts at 06:30 IST): pre-authenticates and caches timetables in MongoDB."""
-    today_name = _today_day_name()
-    if today_name == "Sun":
-        logger.info("Morning prefetch skipped: today is Sunday.")
-        return
-
-    morning_uids = storage.get_all_morning_users()
-    if not morning_uids:
-        return
-
-    logger.info("Starting bounded concurrent morning pre-fetch for %d users...", len(morning_uids))
-    _morning_cache.clear()
-
-    for chat_id in morning_uids:
-        saved = credentials.load_user_credentials(chat_id)
-        if not saved:
-            continue
-
-        try:
-            metric = JobMetrics(
-                job_id=workload_manager._next_job_id("prefetch"),
-                user_id=chat_id,
-                operation="morning_prefetch",
-                queue_name="prefetch",
-                created_at=time.time(),
-                enqueued_at=time.perf_counter(),
-            )
-            job = Job(
-                metrics=metric,
-                handler=_prefetch_user_job,
-                args=(chat_id, saved),
-            )
-            await workload_manager.prefetch_queue.put(job)
-        except Exception as exc:
-            logger.error("Failed to enqueue prefetch job for user %s: %s", chat_id, exc)
+        return await fetch_timetable_html(user_id=uid, metric=metric)
+    except Exception:
+        await perform_login(saved_creds["username"], saved_creds["password"], user_id=uid, max_retries=3)
+        return await fetch_timetable_html(user_id=uid, metric=metric)
 
 
 async def _send_morning_timetable(context: ContextTypes.DEFAULT_TYPE) -> None:
     """
-    Morning delivery job (starts at 06:45 IST):
-    Retrieves timetable using 3-tier cache hierarchy:
-      Tier 1: RAM (_morning_cache)
-      Tier 2: MongoDB (morning_cache collection)
-      Tier 3: ERP Fallback (live fetch if prefetch expired)
-    Dispatches via TelegramOutbox (rate-limited, honors 429).
+    Morning delivery job: fetches each subscribed user's live timetable directly
+    from ERP via the bounded worker queue (no cached timetable HTML) and dispatches
+    via TelegramOutbox.
     """
     today_name = _today_day_name()
     if today_name == "Sun":
@@ -1095,47 +1003,56 @@ async def _send_morning_timetable(context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     today_str = datetime.now().strftime("%Y-%m-%d")
+    pending_jobs: list[tuple[int, asyncio.Task]] = []
     for chat_id in morning_uids:
         if storage.has_morning_alert_sent_today(chat_id, today_str):
             logger.info("Morning alert already sent today (%s) to %s, skipping.", today_str, chat_id)
             continue
 
-        # Tier 1: In-memory RAM cache
-        html = _morning_cache.get(chat_id)
+        saved = credentials.load_user_credentials(chat_id)
+        if not saved:
+            await workload_manager.outbox.send_message(
+                chat_id=chat_id,
+                text="⚠️ <b>Unable to fetch live timetable from ERP this morning.</b>\nPlease check directly in the ERP portal.",
+                parse_mode="HTML",
+            )
+            storage.record_morning_alert_sent(chat_id, today_str)
+            continue
 
-        # Tier 2: MongoDB persistent morning cache
-        if not html:
-            html = storage.load_morning_cache(chat_id)
-            if html:
-                _morning_cache[chat_id] = html
+        task = asyncio.create_task(
+            workload_manager.submit_job(
+                workload_manager.prefetch_queue,
+                chat_id,
+                "morning_live_timetable",
+                "timetable",
+                _fetch_live_morning_timetable,
+                chat_id,
+                saved,
+            )
+        )
+        pending_jobs.append((chat_id, task))
 
-        # Tier 3: Live ERP fallback
-        if not html:
-            saved = credentials.load_user_credentials(chat_id)
-            if saved:
-                try:
-                    try:
-                        html = await fetch_timetable_html(user_id=chat_id)
-                    except Exception:
-                        await perform_login(saved["username"], saved["password"], user_id=chat_id, max_retries=2)
-                        html = await fetch_timetable_html(user_id=chat_id)
-                except Exception as exc:
-                    logger.warning("Tier 3 ERP fallback failed for user %s: %s", chat_id, exc)
+    for chat_id, task in pending_jobs:
+        html: Optional[str] = None
+        try:
+            html = await task
+        except Exception as exc:
+            logger.warning("Live morning ERP fetch failed for user %s: %s", chat_id, exc)
 
         if html:
             try:
                 messages = get_timetable_messages(html, day_filter=today_name)
                 for idx, chunk in enumerate(messages):
-                    header = f"🌅 <b>Good morning! Here is today's schedule ({today_name}):</b>\n\n" if idx == 0 else f"🌅 <b>Schedule ({today_name}) - Part {idx + 1}:</b>\n\n"
+                    header = f"🌅 <b>Good morning! Schedule ({today_name}):</b>\n\n" if idx == 0 else f"🌅 <b>Schedule ({today_name}) - Part {idx + 1}:</b>\n\n"
                     await workload_manager.outbox.send_message(
                         chat_id=chat_id,
                         text=f"{header}{chunk}",
                         parse_mode="HTML",
                     )
                 storage.record_morning_alert_sent(chat_id, today_str)
-                logger.info("Dispatched morning timetable to outbox for chat_id=%s (%d parts)", chat_id, len(messages))
-            except Exception as e:
-                logger.exception("Error formatting morning timetable for chat_id=%s: %s", chat_id, e)
+                logger.info("Dispatched live morning timetable to outbox for chat_id=%s (%d parts)", chat_id, len(messages))
+            except Exception as exc:
+                logger.exception("Error formatting morning timetable for chat_id=%s: %s", chat_id, exc)
         else:
             await workload_manager.outbox.send_message(
                 chat_id=chat_id,
@@ -1144,12 +1061,9 @@ async def _send_morning_timetable(context: ContextTypes.DEFAULT_TYPE) -> None:
             )
             storage.record_morning_alert_sent(chat_id, today_str)
 
-    # Clear memory cache after delivery
-    _morning_cache.clear()
-
 
 def _schedule_morning_timetable_job(context) -> None:
-    """Schedule the daily morning timetable pre-fetch (06:30 IST) and delivery (06:45 IST) jobs."""
+    """Schedule the daily live morning timetable delivery job."""
     if not _is_morning_enabled():
         return
 
@@ -1163,37 +1077,11 @@ def _schedule_morning_timetable_job(context) -> None:
     except Exception:
         tz = None
 
-    # Delivery time (e.g., 06:45 IST)
     scheduled_time = dt_time(
         hour=config.MORNING_TIMETABLE_HOUR,
         minute=config.MORNING_TIMETABLE_MINUTE,
         tzinfo=tz,
     )
-
-    # Pre-fetch warmup time (15 minutes earlier, e.g., 06:30 IST)
-    prefetch_hour = config.MORNING_TIMETABLE_HOUR
-    prefetch_minute = config.MORNING_TIMETABLE_MINUTE - 15
-    if prefetch_minute < 0:
-        prefetch_minute += 60
-        prefetch_hour = (prefetch_hour - 1) % 24
-
-    prefetch_time = dt_time(
-        hour=prefetch_hour,
-        minute=prefetch_minute,
-        tzinfo=tz,
-    )
-
-    if not job_queue.get_jobs_by_name(MORNING_PREFETCH_JOB_NAME):
-        job_queue.run_daily(
-            _prefetch_morning_timetables,
-            time=prefetch_time,
-            name=MORNING_PREFETCH_JOB_NAME,
-        )
-        logger.info(
-            "Scheduled morning pre-fetch warmup job at %02d:%02d IST",
-            prefetch_hour,
-            prefetch_minute,
-        )
 
     if not job_queue.get_jobs_by_name(MORNING_TIMETABLE_JOB_NAME):
         job_queue.run_daily(
@@ -1202,7 +1090,7 @@ def _schedule_morning_timetable_job(context) -> None:
             name=MORNING_TIMETABLE_JOB_NAME,
         )
         logger.info(
-            "Scheduled morning timetable delivery job at %02d:%02d IST",
+            "Scheduled daily live morning timetable job at %02d:%02d IST",
             config.MORNING_TIMETABLE_HOUR,
             config.MORNING_TIMETABLE_MINUTE,
         )
@@ -1233,8 +1121,6 @@ async def morning(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             if context.job_queue:
                 for job in context.job_queue.get_jobs_by_name(MORNING_TIMETABLE_JOB_NAME):
                     job.schedule_removal()
-                for job in context.job_queue.get_jobs_by_name(MORNING_PREFETCH_JOB_NAME):
-                    job.schedule_removal()
         await update.message.reply_text(
             "🔕 <b>Daily morning alert disabled.</b>\n"
             "You will not receive automatic morning schedules.\n\n"
@@ -1254,7 +1140,7 @@ async def morning(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 def _build_status_payload(user_id: int) -> Tuple[str, Optional[InlineKeyboardMarkup]]:
-    """Generate a rich, interactive account and integration status dashboard."""
+    """Generate a compact account & integration status card with styled action buttons."""
     saved_erp = credentials.load_user_credentials(user_id)
     saved_lms = credentials.load_user_lms_credentials(user_id)
     erp_session = load_session(user_id=user_id)
@@ -1262,30 +1148,28 @@ def _build_status_payload(user_id: int) -> Tuple[str, Optional[InlineKeyboardMar
 
     if saved_erp:
         has_cookies = bool(erp_session and erp_session.get("cookies"))
-        cookie_stat = "Active Live Session" if has_cookies else "Session Expired (Auto re-login ready)"
-        erp_status_line = f"🟢 <b>Connected</b> (<code>{html_lib.escape(saved_erp.get('username', ''))}</code>)\n   └ <i>{cookie_stat}</i>"
+        session_tag = "Live" if has_cookies else "Auto-reauth"
+        erp_line = f"🟢 <code>{html_lib.escape(saved_erp.get('username', ''))}</code> · <i>{session_tag}</i>"
     else:
-        erp_status_line = "🔴 <b>Disconnected</b> (Use /login to link account)"
+        erp_line = "🔴 Disconnected (/login)"
 
     if saved_lms:
-        lms_status_line = f"🟢 <b>Connected</b> (<code>{html_lib.escape(saved_lms.get('username', ''))}</code>)\n   └ <i>Moodle Token Active</i>"
+        lms_line = f"🟢 <code>{html_lib.escape(saved_lms.get('username', ''))}</code>"
     else:
-        lms_status_line = "⚪ <b>Disconnected</b> (Use /lms_login to link account)"
+        lms_line = "⚪ Disconnected (/lms_login)"
 
-    if morning_on:
-        morning_status_line = f"🔔 <b>Enabled</b> (Daily {config.MORNING_TIMETABLE_HOUR:02d}:{config.MORNING_TIMETABLE_MINUTE:02d} IST)"
-    else:
-        morning_status_line = "🔕 <b>Disabled</b>"
+    morning_line = (
+        f"🔔 {config.MORNING_TIMETABLE_HOUR:02d}:{config.MORNING_TIMETABLE_MINUTE:02d} IST"
+        if morning_on
+        else "🔕 Off"
+    )
 
     text = (
-        "📊 <b>Account & Integration Status</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"🆔 <b>Telegram ID:</b> <code>{user_id}</code>\n\n"
-        f"🏫 <b>University ERP:</b>\n{erp_status_line}\n\n"
-        f"📚 <b>Moodle LMS:</b>\n{lms_status_line}\n\n"
-        f"⏰ <b>Morning Dispatch:</b>\n{morning_status_line}\n\n"
-        f"🔐 <b>Storage Encryption:</b>\n🛡️ Authenticated Fernet (AES-128-CBC + HMAC-SHA256)\n"
-        "━━━━━━━━━━━━━━━━━━━━━━"
+        "📊 <b>Account Status</b>\n\n"
+        f"<blockquote>🏫 <b>ERP:</b> {erp_line}\n"
+        f"📚 <b>LMS:</b> {lms_line}\n"
+        f"⏰ <b>Morning:</b> {morning_line}\n"
+        f"🔐 <b>Vault:</b> Fernet AES-128</blockquote>"
     )
 
     return text, None
@@ -1308,26 +1192,25 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle interactions from the main dashboard inline buttons."""
     query = update.callback_query
-    await query.answer()
     data = query.data
     user = update.effective_user
     uid = user.id if user else None
     if not uid or not is_authorized(update):
+        security.ack_callback_background(query)
         return
+
+    if data != "menu:morning_toggle":
+        security.ack_callback_background(query)
 
     if data == "menu:open":
         text, markup = _build_dashboard_payload(uid, user.first_name if user else "Student")
-        try:
-            await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
-        except Exception:
-            pass
+        await security.edit_or_reply_text(query.message, text, reply_markup=markup)
         return
 
     if data.startswith("menu:timetable:"):
         target_day = data.split(":", 2)[2]
-        await query.edit_message_text("⚡ <i>Fetching live data from ERP...</i>", parse_mode="HTML")
-        try:
-            html = await workload_manager.submit_coalesced_job(
+        fetch_task = asyncio.create_task(
+            workload_manager.submit_coalesced_job(
                 (uid, "timetable"),
                 workload_manager.timetable_queue,
                 uid,
@@ -1336,19 +1219,27 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                 _fetch_live_timetable_job,
                 uid,
             )
-            context.user_data["last_timetable_html"] = html
-            context.user_data["last_timetable_time"] = time.time()
+        )
+        await security.edit_or_reply_text(query.message, "⚡ <i>Fetching live data from ERP...</i>")
+        try:
+            html = await fetch_task
             messages = get_timetable_messages(html, day_filter=target_day)
             kb = get_timetable_keyboard(target_day)
-            await query.edit_message_text(messages[0] if messages else "⚠️ <i>Empty schedule</i>", parse_mode="HTML", reply_markup=kb)
+            await security.edit_or_reply_text(
+                query.message,
+                messages[0] if messages else "⚠️ <i>Empty schedule</i>",
+                reply_markup=kb,
+            )
         except Exception as exc:
-            await query.edit_message_text(f"⚠️ <i>{html_lib.escape(security.sanitize_user_error(exc, 'Could not load timetable from ERP.'))}</i>", parse_mode="HTML")
+            await security.edit_or_reply_text(
+                query.message,
+                f"⚠️ <i>{html_lib.escape(security.sanitize_user_error(exc, 'Could not load timetable from ERP.'))}</i>",
+            )
         return
 
     if data == "menu:week":
-        await query.edit_message_text("⚡ <i>Fetching live week timetable from ERP...</i>", parse_mode="HTML")
-        try:
-            html = await workload_manager.submit_coalesced_job(
+        fetch_task = asyncio.create_task(
+            workload_manager.submit_coalesced_job(
                 (uid, "week_timetable"),
                 workload_manager.timetable_queue,
                 uid,
@@ -1357,28 +1248,35 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                 _fetch_live_timetable_job,
                 uid,
             )
-            context.user_data["last_timetable_html"] = html
-            context.user_data["last_timetable_time"] = time.time()
+        )
+        await security.edit_or_reply_text(query.message, "⚡ <i>Fetching live week timetable from ERP...</i>")
+        try:
+            html = await fetch_task
             messages = get_timetable_messages(html)
-            await query.edit_message_text(messages[0] if messages else "⚠️ <i>Empty schedule</i>", parse_mode="HTML", reply_markup=None)
+            await security.edit_or_reply_text(
+                query.message,
+                messages[0] if messages else "⚠️ <i>Empty schedule</i>",
+            )
             for extra in messages[1:]:
                 await context.bot.send_message(chat_id=uid, text=extra, parse_mode="HTML")
         except Exception as exc:
-            await query.edit_message_text(f"⚠️ <i>{html_lib.escape(security.sanitize_user_error(exc, 'Could not load week timetable from ERP.'))}</i>", parse_mode="HTML")
+            await security.edit_or_reply_text(
+                query.message,
+                f"⚠️ <i>{html_lib.escape(security.sanitize_user_error(exc, 'Could not load week timetable from ERP.'))}</i>",
+            )
         return
 
     if data == "menu:submissions":
         saved_lms = credentials.load_user_lms_credentials(uid)
         if not saved_lms:
-            await query.edit_message_text(
+            await security.edit_or_reply_text(
+                query.message,
                 "<b>LMS Not Connected</b>\n\n"
-                "Please connect your KL Moodle LMS account first using /lms_login to view your pending submissions and deadlines.",
-                parse_mode="HTML",
-                reply_markup=None,
+                "Please connect your KL Moodle LMS account first using /lms_login to view pending deadlines.",
             )
             return
 
-        await query.edit_message_text("⚡ <i>Fetching live submissions from LMS...</i>", parse_mode="HTML")
+        await security.edit_or_reply_text(query.message, "⚡ <i>Fetching live submissions from LMS...</i>")
         await workload_manager.submit_coalesced_job(
             (uid, "lms_tasks"),
             workload_manager.lms_queue,
@@ -1395,25 +1293,16 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         return
 
     if data == "menu:outpass":
-        outpass_greeting = (
-            "🏠 <b>Hostel Outpass Services</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━━━\n"
-            "Apply for digital hostel gate outing passes with instant warden routing.\n\n"
-            "Send /outpass in chat to start the step-by-step application, or check your past requests."
-        )
-        await query.edit_message_text(outpass_greeting, parse_mode="HTML", reply_markup=None)
+        await start_outpass_wizard(update, context)
         return
 
     if data == "menu:friend":
         context.user_data["friend_login"] = True
         context.user_data["login_state"] = STATE_WAITING_USERNAME
         cancel_kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="menu:open")]])
-        await query.edit_message_text(
-            "👥 <b>Friend's Timetable Lookup</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━━\n"
-            "Please send your friend's ERP <b>username / Student ID</b>:\n\n"
-            "<i>(Their credentials will be used once in-memory and will never be saved to database)</i>",
-            parse_mode="HTML",
+        await security.edit_or_reply_text(
+            query.message,
+            "👥 <b>Friend Timetable</b>\n<blockquote>Send your friend's ERP username / ID in chat</blockquote>",
             reply_markup=cancel_kb,
         )
         return
@@ -1423,28 +1312,21 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         storage.set_user_morning_enabled(uid, not is_on)
         if not is_on:
             _schedule_morning_timetable_job(context)
-            await query.answer("🔔 Daily morning alerts enabled at 06:45 AM IST!", show_alert=False)
+            security.ack_callback_background(query, f"🔔 Daily morning alerts enabled at {config.MORNING_TIMETABLE_HOUR:02d}:{config.MORNING_TIMETABLE_MINUTE:02d} IST!", show_alert=False)
         else:
-            await query.answer("🔕 Daily morning alerts disabled.", show_alert=False)
+            security.ack_callback_background(query, "🔕 Daily morning alerts disabled.", show_alert=False)
         text, markup = _build_dashboard_payload(uid, user.first_name if user else "Student")
-        try:
-            await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
-        except Exception:
-            pass
+        await security.edit_or_reply_text(query.message, text, reply_markup=markup)
         return
 
     if data == "menu:status":
         text, markup = _build_status_payload(uid)
-        try:
-            await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
-        except Exception:
-            pass
+        await security.edit_or_reply_text(query.message, text, reply_markup=markup)
         return
 
     if data == "menu:help":
         help_text = (
-            "📖 <b>KL University Assistant Guide</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━━━\n"
+            "📖 <b>KL University Assistant Guide</b>\n\n"
             "• <code>/menu</code> — Open interactive dashboard\n"
             "• <code>/timetable [day]</code> — Live classes & rooms\n"
             "• <code>/week</code> — Full weekly timetable schedule\n"
@@ -1456,17 +1338,16 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
             "• <code>/lms_login</code> — Connect Moodle LMS account\n"
             "• <code>/status</code> — Account and integration status\n"
             "• <code>/privacy</code> — Privacy & encryption policy\n"
-            "• <code>/logout</code> — Log out ERP and purge data\n"
-            "━━━━━━━━━━━━━━━━━━━━━━"
+            "• <code>/logout</code> — Log out ERP and purge data"
         )
-        await query.edit_message_text(help_text, parse_mode="HTML", reply_markup=None)
+        await security.edit_or_reply_text(query.message, help_text)
         return
 
 
 async def handle_timetable_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle day switching, week view, and timetable refreshing from inline buttons."""
     query = update.callback_query
-    await query.answer()
+    security.ack_callback_background(query)
     data = query.data
     user = update.effective_user
     uid = user.id if user else None
@@ -1475,13 +1356,9 @@ async def handle_timetable_callback(update: Update, context: ContextTypes.DEFAUL
 
     if data.startswith("tt:day:"):
         target_day = data.split(":", 2)[2]
-        html = context.user_data.get("last_timetable_html")
-        cached_time = context.user_data.get("last_timetable_time", 0)
-
-        if not html or (time.time() - cached_time > 60):
-            try:
-                await query.edit_message_text("⚡ <i>Fetching live timetable from ERP...</i>", parse_mode="HTML")
-                html = await workload_manager.submit_coalesced_job(
+        try:
+            fetch_task = asyncio.create_task(
+                workload_manager.submit_coalesced_job(
                     (uid, "timetable"),
                     workload_manager.timetable_queue,
                     uid,
@@ -1490,86 +1367,100 @@ async def handle_timetable_callback(update: Update, context: ContextTypes.DEFAUL
                     _fetch_live_timetable_job,
                     uid,
                 )
-                context.user_data["last_timetable_html"] = html
-                context.user_data["last_timetable_time"] = time.time()
-            except Exception as exc:
-                await query.edit_message_text(f"⚠️ <i>{html_lib.escape(security.sanitize_user_error(exc, 'Could not load timetable from ERP.'))}</i>", parse_mode="HTML")
-                return
+            )
+            await security.edit_or_reply_text(query.message, "⚡ <i>Fetching live timetable from ERP...</i>")
+            html = await fetch_task
+        except Exception as exc:
+            await security.edit_or_reply_text(
+                query.message,
+                f"⚠️ <i>{html_lib.escape(security.sanitize_user_error(exc, 'Could not load timetable from ERP.'))}</i>",
+            )
+            return
 
         messages = get_timetable_messages(html, day_filter=target_day)
         kb = get_timetable_keyboard(target_day)
-        try:
-            await query.edit_message_text(messages[0] if messages else "🏖️ <i>No classes found for this day.</i>", parse_mode="HTML", reply_markup=kb)
-        except Exception:
-            pass
+        await security.edit_or_reply_text(
+            query.message,
+            messages[0] if messages else "🏖️ <i>No classes found for this day.</i>",
+            reply_markup=kb,
+        )
         return
 
     if data.startswith("tt:refresh:"):
         target_day = data.split(":", 2)[2]
         try:
-            await query.edit_message_text("⚡ <i>Refreshing live timetable from ERP...</i>", parse_mode="HTML")
-            html = await workload_manager.submit_coalesced_job(
-                (uid, "timetable"),
-                workload_manager.timetable_queue,
-                uid,
-                "fetch_timetable",
-                "timetable",
-                _fetch_live_timetable_job,
-                uid,
+            fetch_task = asyncio.create_task(
+                workload_manager.submit_coalesced_job(
+                    (uid, "timetable"),
+                    workload_manager.timetable_queue,
+                    uid,
+                    "fetch_timetable",
+                    "timetable",
+                    _fetch_live_timetable_job,
+                    uid,
+                )
             )
-            context.user_data["last_timetable_html"] = html
-            context.user_data["last_timetable_time"] = time.time()
+            await security.edit_or_reply_text(query.message, "⚡ <i>Refreshing live timetable from ERP...</i>")
+            html = await fetch_task
             messages = get_timetable_messages(html, day_filter=target_day)
             kb = get_timetable_keyboard(target_day)
-            await query.edit_message_text(messages[0] if messages else "🏖️ <i>No classes found for this day.</i>", parse_mode="HTML", reply_markup=kb)
+            await security.edit_or_reply_text(
+                query.message,
+                messages[0] if messages else "🏖️ <i>No classes found for this day.</i>",
+                reply_markup=kb,
+            )
         except Exception as exc:
-            await query.edit_message_text(f"⚠️ <i>{html_lib.escape(security.sanitize_user_error(exc, 'Failed to refresh timetable from ERP.'))}</i>", parse_mode="HTML")
+            await security.edit_or_reply_text(
+                query.message,
+                f"⚠️ <i>{html_lib.escape(security.sanitize_user_error(exc, 'Failed to refresh timetable from ERP.'))}</i>",
+            )
         return
 
     if data == "tt:week":
         try:
-            await query.edit_message_text("⚡ <i>Fetching live week timetable from ERP...</i>", parse_mode="HTML")
-            html = await workload_manager.submit_coalesced_job(
-                (uid, "week_timetable"),
-                workload_manager.timetable_queue,
-                uid,
-                "fetch_week_timetable",
-                "timetable",
-                _fetch_live_timetable_job,
-                uid,
+            fetch_task = asyncio.create_task(
+                workload_manager.submit_coalesced_job(
+                    (uid, "week_timetable"),
+                    workload_manager.timetable_queue,
+                    uid,
+                    "fetch_week_timetable",
+                    "timetable",
+                    _fetch_live_timetable_job,
+                    uid,
+                )
             )
-            context.user_data["last_timetable_html"] = html
-            context.user_data["last_timetable_time"] = time.time()
+            await security.edit_or_reply_text(query.message, "⚡ <i>Fetching live week timetable from ERP...</i>")
+            html = await fetch_task
         except Exception as exc:
-            await query.edit_message_text(f"⚠️ <i>{html_lib.escape(security.sanitize_user_error(exc, 'Could not load week timetable from ERP.'))}</i>", parse_mode="HTML")
+            await security.edit_or_reply_text(
+                query.message,
+                f"⚠️ <i>{html_lib.escape(security.sanitize_user_error(exc, 'Could not load week timetable from ERP.'))}</i>",
+            )
             return
 
         messages = get_timetable_messages(html)
-        try:
-            await query.edit_message_text(messages[0], parse_mode="HTML", reply_markup=None)
-            for extra in messages[1:]:
-                await context.bot.send_message(chat_id=uid, text=extra, parse_mode="HTML")
-        except Exception:
-            pass
+        await security.edit_or_reply_text(query.message, messages[0] if messages else "⚠️ <i>Empty schedule</i>")
+        for extra in messages[1:]:
+            await context.bot.send_message(chat_id=uid, text=extra, parse_mode="HTML")
         return
 
 
 async def handle_status_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle interactions from the status dashboard inline buttons."""
     query = update.callback_query
-    await query.answer()
     data = query.data
     user = update.effective_user
     uid = user.id if user else None
     if not uid or not is_authorized(update):
+        security.ack_callback_background(query)
         return
+
+    if data not in ("status:toggle_morning", "status:logout_erp", "status:logout_lms"):
+        security.ack_callback_background(query)
 
     if data == "status:refresh":
         text, markup = _build_status_payload(uid)
-        try:
-            await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
-        except Exception:
-            pass
+        await security.edit_or_reply_text(query.message, text, reply_markup=markup)
         return
 
     if data == "status:toggle_morning":
@@ -1577,14 +1468,11 @@ async def handle_status_callback(update: Update, context: ContextTypes.DEFAULT_T
         storage.set_user_morning_enabled(uid, not is_on)
         if not is_on:
             _schedule_morning_timetable_job(context)
-            await query.answer("🔔 Daily morning alerts enabled at 06:45 AM IST!", show_alert=False)
+            security.ack_callback_background(query, f"🔔 Daily morning alerts enabled at {config.MORNING_TIMETABLE_HOUR:02d}:{config.MORNING_TIMETABLE_MINUTE:02d} IST!", show_alert=False)
         else:
-            await query.answer("🔕 Daily morning alerts disabled.", show_alert=False)
+            security.ack_callback_background(query, "🔕 Daily morning alerts disabled.", show_alert=False)
         text, markup = _build_status_payload(uid)
-        try:
-            await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
-        except Exception:
-            pass
+        await security.edit_or_reply_text(query.message, text, reply_markup=markup)
         return
 
     if data == "status:login":
@@ -1602,28 +1490,24 @@ async def handle_status_callback(update: Update, context: ContextTypes.DEFAULT_T
             reset_user_client(uid)
             credentials.delete_user_credentials(uid)
             storage.delete_user_session(uid)
-            await query.answer("Logged out of ERP successfully.", show_alert=False)
+            security.ack_callback_background(query, "Logged out of ERP successfully.", show_alert=False)
         except Exception as e:
+            security.ack_callback_background(query)
             logger.error("Error logging out ERP: %s", e)
         text, markup = _build_status_payload(uid)
-        try:
-            await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
-        except Exception:
-            pass
+        await security.edit_or_reply_text(query.message, text, reply_markup=markup)
         return
 
     if data == "status:logout_lms":
         try:
             credentials.delete_user_lms_credentials(uid)
             LMSService.invalidate_user_cache(uid)
-            await query.answer("Disconnected LMS account.", show_alert=False)
+            security.ack_callback_background(query, "Disconnected LMS account.", show_alert=False)
         except Exception as e:
+            security.ack_callback_background(query)
             logger.error("Error logging out LMS: %s", e)
         text, markup = _build_status_payload(uid)
-        try:
-            await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
-        except Exception:
-            pass
+        await security.edit_or_reply_text(query.message, text, reply_markup=markup)
         return
 
 
@@ -1743,24 +1627,10 @@ async def _setup_bot_commands(app: Application) -> None:
         logger.warning("Could not set chat menu button: %s", exc)
 
     try:
-        bot_desc = (
-            "Your smart assistant for KL University ERP & LMS.\n\n"
-            "Features:\n"
-            "• Real-time ERP timetable (/timetable, /week)\n"
-            "• Daily 7:00 AM class schedule (/morning)\n"
-            "• LMS pending assignments & deadlines (/submissions)\n"
-            "• Automated deadline alerts (48h & 6h reminders)\n"
-            "• Instant new task announcements\n"
-            "• Hostel e-outing outpass tracking & apply (/outpass)\n"
-            "• Friend timetable lookup (/friend)\n"
-            "• Authenticated Fernet encryption for credentials"
-        )
-        bot_short_desc = (
-            "Your all-in-one KL University assistant for ERP timetable, LMS submissions, deadlines & morning alerts."
-        )
-        await app.bot.set_my_description(bot_desc)
+        bot_short_desc = "KL University ERP Timetable, LMS & Hostel Outpass."
+        await app.bot.set_my_description("")
         await app.bot.set_my_short_description(bot_short_desc)
-        logger.info("Updated Telegram bot descriptions successfully.")
+        logger.info("Updated Telegram bot profile successfully.")
     except Exception as exc:
         logger.warning("Could not set bot profile descriptions: %s", exc)
 
@@ -1800,6 +1670,15 @@ async def _post_shutdown(app: Application) -> None:
     await workload_manager.stop()
 
 
+async def _error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Log transient Telegram network timeouts gracefully instead of dropping full tracebacks."""
+    err = context.error
+    if isinstance(err, (TimedOut, NetworkError)):
+        logger.warning("Transient Telegram API network issue: %s", err)
+        return
+    logger.exception("Unhandled exception while processing Telegram update", exc_info=err)
+
+
 def main() -> None:
     if not config.TELEGRAM_BOT_TOKEN:
         raise RuntimeError("TELEGRAM_BOT_TOKEN is not set. Check your .env file.")
@@ -1808,6 +1687,15 @@ def main() -> None:
         Application.builder()
         .token(config.TELEGRAM_BOT_TOKEN)
         .defaults(Defaults(protect_content=True))
+        .concurrent_updates(True)
+        .connect_timeout(15.0)
+        .read_timeout(15.0)
+        .write_timeout(15.0)
+        .pool_timeout(5.0)
+        .get_updates_connect_timeout(15.0)
+        .get_updates_read_timeout(15.0)
+        .get_updates_write_timeout(15.0)
+        .get_updates_pool_timeout(5.0)
         .job_queue(JobQueue())
         .post_init(_post_init)
         .post_shutdown(_post_shutdown)
@@ -1819,6 +1707,7 @@ def main() -> None:
         logger.warning("AIORateLimiter optional package not loaded (%s); continuing with security anti-flood middleware.", exc)
 
     application = builder.build()
+    application.add_error_handler(_error_handler)
 
     # Register Anti-Flood / Anti-DoS Middleware at group=-1 (executes before all handlers)
     application.add_handler(TypeHandler(Update, security.anti_flood_middleware), group=-1)
@@ -1881,7 +1770,7 @@ def main() -> None:
         application.job_queue.run_repeating(
             _session_warmer_job,
             interval=1200,
-            first=600,
+            first=15,
             name="erp_session_warmer",
         )
 

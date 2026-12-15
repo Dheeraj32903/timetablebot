@@ -1,8 +1,10 @@
+import asyncio
 import html as html_lib
 import logging
 from datetime import datetime, date, timedelta
 from typing import Optional
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ChatAction, KeyboardButtonStyle
 from telegram.ext import ContextTypes
 
 import config
@@ -10,7 +12,7 @@ import credentials
 import erp.outpass as outpass_api
 from calendar_ui import create_calendar, parse_calendar_callback
 from erp.session import load_session
-from security import user_concurrency
+from security import ack_callback_background, edit_or_reply_text, send_typing_background, user_concurrency
 from workload import workload_manager
 
 logger = logging.getLogger(__name__)
@@ -82,12 +84,15 @@ def create_hour_picker(step_prefix: str, selected_date: str) -> InlineKeyboardMa
         for h in range(row_start, row_start + 4):
             row.append(
                 InlineKeyboardButton(
-                    f"{h}:00",
+                    f"{h:02d}:00",
                     callback_data=f"outpass:hr:{step_prefix}:{h}"
                 )
             )
         keyboard.append(row)
-    keyboard.append([InlineKeyboardButton("❌ Cancel Outpass", callback_data="outpass:cancel")])
+    keyboard.append([
+        InlineKeyboardButton("‹ Back", callback_data=f"outpass:back_cal:{step_prefix}"),
+        InlineKeyboardButton("Cancel", callback_data="outpass:cancel", style=KeyboardButtonStyle.DANGER),
+    ])
     return InlineKeyboardMarkup(keyboard)
 
 
@@ -101,7 +106,7 @@ def create_minute_picker(step_prefix: str, hour: int, selected_date: str) -> Inl
     for row_start in range(0, 12, 4):
         row = []
         for m in minutes[row_start:row_start + 4]:
-            label = f"{hour}:{m:02d}"
+            label = f"{hour:02d}:{m:02d}"
             time_val = f"{hour:02d}:{m:02d}:00"
             row.append(
                 InlineKeyboardButton(
@@ -112,40 +117,77 @@ def create_minute_picker(step_prefix: str, hour: int, selected_date: str) -> Inl
         keyboard.append(row)
 
     keyboard.append([
-        InlineKeyboardButton("🔙 Back to Hours", callback_data=f"outpass:back_hr:{step_prefix}"),
-        InlineKeyboardButton("❌ Cancel Outpass", callback_data="outpass:cancel"),
+        InlineKeyboardButton("‹ Hours", callback_data=f"outpass:back_hr:{step_prefix}"),
+        InlineKeyboardButton("Cancel", callback_data="outpass:cancel", style=KeyboardButtonStyle.DANGER),
     ])
     return InlineKeyboardMarkup(keyboard)
+
+
+def _build_reason_keyboard() -> InlineKeyboardMarkup:
+    """Build quick 1-tap reason chips alongside custom chat typing."""
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🏠 Home Visit", callback_data="outpass:reason:Home Visit"),
+            InlineKeyboardButton("🏥 Medical", callback_data="outpass:reason:Medical"),
+        ],
+        [
+            InlineKeyboardButton("🛍️ Shopping", callback_data="outpass:reason:Shopping"),
+            InlineKeyboardButton("👤 Personal", callback_data="outpass:reason:Personal"),
+        ],
+        [
+            InlineKeyboardButton("Cancel", callback_data="outpass:cancel", style=KeyboardButtonStyle.DANGER),
+        ],
+    ])
+
+
+def _build_outpass_status_keyboard(uid: int, outpasses: list) -> InlineKeyboardMarkup:
+    """Build styled status action buttons including Telegram CopyTextButton for pass ID."""
+    buttons = [
+        [
+            InlineKeyboardButton("↻ Refresh", callback_data="outpass:refresh"),
+            InlineKeyboardButton("+ Apply Pass", callback_data="outpass:start", style=KeyboardButtonStyle.PRIMARY),
+        ]
+    ]
+    if outpasses and outpasses[0].get("id"):
+        pass_id = str(outpasses[0]["id"])
+        buttons.append([
+            InlineKeyboardButton(f"📋 Copy #{pass_id}", copy_text=CopyTextButton(text=pass_id))
+        ])
+    if uid in _test_outpass_store:
+        buttons.append([
+            InlineKeyboardButton("Toggle Status", callback_data="outpass:toggle_test_status"),
+            InlineKeyboardButton("Reset Demo", callback_data="outpass:clear_test_status", style=KeyboardButtonStyle.DANGER),
+        ])
+    return InlineKeyboardMarkup(buttons)
 
 
 def format_outpass_history_message(outpasses: list) -> str:
     if not outpasses:
         return (
-            "🏠 <b>Hostel Outpass Status</b>\n\n"
-            "ℹ️ No active outpass requests found.\n\n"
-            "Tap <b>➕ Apply New Outpass</b> below to test or submit an e-outing request!"
+            "🏠 <b>Hostel Outpass</b>\n"
+            "<blockquote>No active outpass requests.</blockquote>"
         )
 
-    # Focus strictly on the latest / active outpass status
     latest = outpasses[0]
     badge = _status_badge(latest.get("status", ""))
     out_t = _format_time_friendly(latest.get("out_time", ""))
     in_t = _format_time_friendly(latest.get("in_time", ""))
+    pass_id = html_lib.escape(str(latest.get("id", "N/A")))
+    outing_dt = _friendly_date(latest.get("outing_date", "N/A"))
+    reason = html_lib.escape(str(latest.get("reason", "N/A")))
+    warden = html_lib.escape(str(latest.get("warden_name", "N/A")))
 
     msg = [
-        "🏠 <b>Hostel Outpass Status</b>",
-        "━━━━━━━━━━━━━━━━━━━",
-        f"🎫 <b>Request #{html_lib.escape(str(latest.get('id', 'N/A')))}</b>",
-        f"📅 <b>Outing Date:</b> <code>{_friendly_date(latest.get('outing_date', 'N/A'))}</code>",
-        f"📌 <b>Status:</b> {badge}",
-        f"🛫 <b>Out Date & Time:</b> <code>{out_t}</code>",
-        f"🛬 <b>In Date & Time:</b> <code>{in_t}</code>",
-        f"📝 <b>Reason:</b> <i>{html_lib.escape(str(latest.get('reason', 'N/A')))}</i>",
-        f"👮 <b>Warden:</b> {html_lib.escape(str(latest.get('warden_name', 'N/A')))}",
+        f"🏠 <b>Hostel Outpass</b>  ·  {badge}",
+        "",
+        f"<blockquote>🎫 <b>#{pass_id}</b>  ·  <code>{outing_dt}</code>",
+        f"🛫 <code>{out_t}</code>  ➔  <code>{in_t}</code>",
+        f"📝 <i>{reason}</i></blockquote>",
+        f"👮 {warden}",
     ]
 
     if latest.get("approved_by") and latest.get("approved_by") != "N/A":
-        msg.append(f"✍️ <b>Approved By:</b> <code>{html_lib.escape(str(latest.get('approved_by')))}</code>")
+        msg.append(f"✓ <b>By:</b> <code>{html_lib.escape(str(latest.get('approved_by')))}</code>")
 
     return "\n".join(msg)
 
@@ -165,27 +207,39 @@ async def outpass_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     async with user_concurrency.task_guard(uid) as acquired:
         if not acquired:
             await update.message.reply_text(
-                "⏳ <b>Request in progress.</b>\nYour previous request is still running. Please wait for it to finish.",
+                "⏳ <b>Request in progress.</b>\nPlease wait a moment.",
                 parse_mode="HTML",
             )
             return
 
-        status_msg = await update.message.reply_text("⏳ <b>Checking your outpass status...</b>", parse_mode="HTML")
+        saved = credentials.load_user_credentials(uid)
+        sess = load_session(user_id=uid)
+        fetch_task = None
+        if saved and sess and sess.get("cookies"):
+            fetch_task = asyncio.create_task(
+                workload_manager.submit_job(
+                    workload_manager.outpass_queue,
+                    uid,
+                    "fetch_outpass_history",
+                    "outpass",
+                    outpass_api.fetch_outpass_history,
+                    user_id=uid,
+                )
+            )
+
+        status_msg = None
+        if update.effective_chat:
+            send_typing_background(context.bot, update.effective_chat.id, ChatAction.TYPING)
+        try:
+            status_msg = await update.message.reply_text("⚡ <i>Loading outpass...</i>", parse_mode="HTML")
+        except Exception as send_exc:
+            logger.warning("Failed sending outpass status placeholder: %s", send_exc)
 
         try:
             outpasses = []
-            saved = credentials.load_user_credentials(uid)
-            sess = load_session(user_id=uid)
-            if saved and sess and sess.get("cookies"):
+            if fetch_task is not None:
                 try:
-                    outpasses = await workload_manager.submit_job(
-                        workload_manager.outpass_queue,
-                        uid,
-                        "fetch_outpass_history",
-                        "outpass",
-                        outpass_api.fetch_outpass_history,
-                        user_id=uid,
-                    )
+                    outpasses = await fetch_task
                 except Exception:
                     outpasses = []
 
@@ -193,30 +247,21 @@ async def outpass_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 outpasses = _test_outpass_store.get(uid, [])
 
             text = format_outpass_history_message(outpasses)
-
-            buttons = [
-                [
-                    InlineKeyboardButton("🔄 Refresh Status", callback_data="outpass:refresh"),
-                    InlineKeyboardButton("➕ Apply New Outpass", callback_data="outpass:start"),
-                ]
-            ]
-            if uid in _test_outpass_store:
-                buttons.append([
-                    InlineKeyboardButton("🧪 Toggle Status (Approved ⇄ Pending)", callback_data="outpass:toggle_test_status")
-                ])
-                buttons.append([
-                    InlineKeyboardButton("🗑️ Clear / Reset Test Pass", callback_data="outpass:clear_test_status")
-                ])
-            keyboard = InlineKeyboardMarkup(buttons)
-            await status_msg.edit_text(text, parse_mode="HTML", reply_markup=keyboard)
+            keyboard = _build_outpass_status_keyboard(uid, outpasses)
+            if status_msg:
+                await edit_or_reply_text(status_msg, text, reply_markup=keyboard)
+            else:
+                await update.message.reply_text(text, parse_mode="HTML", reply_markup=keyboard)
         except Exception as exc:
             logger.error("Outpass command error: %s", exc)
             err_text = (
-                "❌ <b>Could not load outpass status.</b>\n\n"
-                f"<i>{exc}</i>\n\n"
+                "❌ <b>Could not load outpass status.</b>\n"
                 "Make sure you are logged in with /login or try again."
             )
-            await status_msg.edit_text(err_text, parse_mode="HTML")
+            if status_msg:
+                await edit_or_reply_text(status_msg, err_text)
+            else:
+                await update.message.reply_text(err_text, parse_mode="HTML")
 
 
 async def start_outpass_wizard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -235,28 +280,25 @@ async def start_outpass_wizard(update: Update, context: ContextTypes.DEFAULT_TYP
     saved = credentials.load_user_credentials(uid)
     sess = load_session(user_id=uid)
     is_live = bool(saved and sess and sess.get("cookies"))
-    mode_hint = "" if is_live else "\n<i>(🧪 Test / Demo Mode active — connect /login for live ERP)</i>\n"
+    mode_tag = "" if is_live else "  <code>Demo</code>"
 
     text = (
-        "🏠 <b>Hostel Outpass Application</b>\n\n"
-        f"{mode_hint}"
-        "Please select your outpass category:\n\n"
-        "• ⏱️ <b>Local Outing (Hours)</b>: Return on the same day within regular campus hours.\n"
-        "• 🏡 <b>Home Outing (Days)</b>: Weekend trip or travel home."
+        f"🏠 <b>Apply Outpass</b>{mode_tag}\n"
+        "<blockquote>Select pass category below</blockquote>"
     )
 
     buttons = [
         [
-            InlineKeyboardButton("⏱️ Local Outing (Hours)", callback_data="outpass:type:hours"),
-            InlineKeyboardButton("🏡 Home Outing (Days)", callback_data="outpass:type:days"),
+            InlineKeyboardButton("Local · Hours", callback_data="outpass:type:hours", style=KeyboardButtonStyle.PRIMARY),
+            InlineKeyboardButton("Home · Days", callback_data="outpass:type:days", style=KeyboardButtonStyle.PRIMARY),
         ],
         [
-            InlineKeyboardButton("❌ Cancel", callback_data="outpass:cancel")
+            InlineKeyboardButton("Cancel", callback_data="outpass:cancel", style=KeyboardButtonStyle.DANGER),
         ]
     ]
 
     if update.callback_query:
-        await update.callback_query.edit_message_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(buttons))
+        await edit_or_reply_text(update.callback_query.message, text, reply_markup=InlineKeyboardMarkup(buttons))
     elif update.message:
         await update.message.reply_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(buttons))
 
@@ -268,22 +310,31 @@ apply_outpass_command = start_outpass_wizard
 async def handle_outpass_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Central router for outpass wizard interactions and calendar date picking."""
     query = update.callback_query
-    await query.answer()
-
     if not is_authorized(update):
+        ack_callback_background(query)
         return
 
     data = query.data
     user = update.effective_user
     uid = user.id if user else None
     if not uid:
+        ack_callback_background(query)
         return
+
+    # Defer callback ack on branches that may display a custom toast/alert popup
+    custom_ack = (
+        data in ("outpass:refresh", "outpass:confirm_local", "outpass:confirm_home")
+        or data.startswith("outpass:min:home_in:")
+        or data.startswith("outpass:min:loc_in:")
+    )
+    if not custom_ack:
+        ack_callback_background(query)
 
     # --- Cancel action ---
     if data in ("outpass:cancel", "outcal_local:cancel", "outcal_home_out:cancel", "outcal_home_in:cancel"):
         context.user_data.pop("outpass_flow", None)
         context.user_data.pop("login_state", None)
-        await query.edit_message_text("❌ <b>Outpass application cancelled.</b>", parse_mode="HTML")
+        await edit_or_reply_text(query.message, "❌ <b>Cancelled</b>")
         return
 
     # --- Start wizard ---
@@ -295,24 +346,33 @@ async def handle_outpass_callback(update: Update, context: ContextTypes.DEFAULT_
     if data == "outpass:refresh":
         async with user_concurrency.task_guard(uid) as acquired:
             if not acquired:
-                await query.answer("⏳ Outpass refresh already in progress...", show_alert=False)
+                ack_callback_background(query, "⏳ Outpass refresh already in progress...", show_alert=False)
                 return
 
-            await query.edit_message_text("🔄 <i>Refreshing outpass status...</i>", parse_mode="HTML")
+            ack_callback_background(query)
+            if update.effective_chat:
+                send_typing_background(context.bot, update.effective_chat.id, ChatAction.TYPING)
+            saved = credentials.load_user_credentials(uid)
+            sess = load_session(user_id=uid)
+            fetch_task = None
+            if saved and sess and sess.get("cookies"):
+                fetch_task = asyncio.create_task(
+                    workload_manager.submit_job(
+                        workload_manager.outpass_queue,
+                        uid,
+                        "fetch_outpass_history",
+                        "outpass",
+                        outpass_api.fetch_outpass_history,
+                        user_id=uid,
+                    )
+                )
+
+            await edit_or_reply_text(query.message, "🔄 <i>Refreshing outpass...</i>")
             try:
                 outpasses = []
-                saved = credentials.load_user_credentials(uid)
-                sess = load_session(user_id=uid)
-                if saved and sess and sess.get("cookies"):
+                if fetch_task is not None:
                     try:
-                        outpasses = await workload_manager.submit_job(
-                            workload_manager.outpass_queue,
-                            uid,
-                            "fetch_outpass_history",
-                            "outpass",
-                            outpass_api.fetch_outpass_history,
-                            user_id=uid,
-                        )
+                        outpasses = await fetch_task
                     except Exception:
                         outpasses = []
 
@@ -320,24 +380,11 @@ async def handle_outpass_callback(update: Update, context: ContextTypes.DEFAULT_
                     outpasses = _test_outpass_store.get(uid, [])
 
                 text = format_outpass_history_message(outpasses)
-                buttons = [
-                    [
-                        InlineKeyboardButton("🔄 Refresh Status", callback_data="outpass:refresh"),
-                        InlineKeyboardButton("➕ Apply New Outpass", callback_data="outpass:start"),
-                    ]
-                ]
-                if uid in _test_outpass_store:
-                    buttons.append([
-                        InlineKeyboardButton("🧪 Toggle Status (Approved ⇄ Pending)", callback_data="outpass:toggle_test_status")
-                    ])
-                    buttons.append([
-                        InlineKeyboardButton("🗑️ Clear / Reset Test Pass", callback_data="outpass:clear_test_status")
-                    ])
-                keyboard = InlineKeyboardMarkup(buttons)
-                await query.edit_message_text(text, parse_mode="HTML", reply_markup=keyboard)
+                keyboard = _build_outpass_status_keyboard(uid, outpasses)
+                await edit_or_reply_text(query.message, text, reply_markup=keyboard)
             except Exception as exc:
                 logger.error("Outpass refresh error: %s", exc)
-                await query.edit_message_text("❌ <i>Could not refresh outpass status. Please try again.</i>", parse_mode="HTML")
+                await edit_or_reply_text(query.message, "❌ <i>Could not refresh outpass status.</i>")
             return
 
     # --- Toggle Test Outpass Status ---
@@ -352,35 +399,17 @@ async def handle_outpass_callback(update: Update, context: ContextTypes.DEFAULT_
                 records[0]["status"] = "Approved"
                 records[0]["approved_by"] = "Dr. K. Srinivas (Chief Warden)"
         text = format_outpass_history_message(records)
-        buttons = [
-            [
-                InlineKeyboardButton("🔄 Refresh Status", callback_data="outpass:refresh"),
-                InlineKeyboardButton("➕ Apply New Outpass", callback_data="outpass:start"),
-            ],
-            [
-                InlineKeyboardButton("🧪 Toggle Status (Approved ⇄ Pending)", callback_data="outpass:toggle_test_status")
-            ],
-            [
-                InlineKeyboardButton("🗑️ Clear / Reset Test Pass", callback_data="outpass:clear_test_status")
-            ]
-        ]
-        await query.edit_message_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(buttons))
+        await edit_or_reply_text(query.message, text, reply_markup=_build_outpass_status_keyboard(uid, records))
         return
 
     # --- Clear / Reset Test Outpass ---
     if data == "outpass:clear_test_status":
         _test_outpass_store.pop(uid, None)
         text = format_outpass_history_message([])
-        buttons = [
-            [
-                InlineKeyboardButton("🔄 Refresh Status", callback_data="outpass:refresh"),
-                InlineKeyboardButton("➕ Apply New Outpass", callback_data="outpass:start"),
-            ]
-        ]
-        await query.edit_message_text(
-            "🗑️ <b>Test outpass reset successfully!</b>\n\n" + text,
-            parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup(buttons),
+        await edit_or_reply_text(
+            query.message,
+            f"🗑️ <b>Demo pass cleared</b>\n\n{text}",
+            reply_markup=_build_outpass_status_keyboard(uid, []),
         )
         return
 
@@ -396,11 +425,9 @@ async def handle_outpass_callback(update: Update, context: ContextTypes.DEFAULT_
         flow["meals"] = {"breakfast": "NO", "lunch": "NO", "snack": "NO", "dinner": "NO"}
         now = datetime.now()
         cal_kb = create_calendar(now.year, now.month, prefix="outcal_local", min_date=now.date())
-        await query.edit_message_text(
-            "⏱️ <b>Local Outing — Step 1 of 5</b>\n\n"
-            "📅 <b>Select Outpass Date:</b>\n"
-            "Tap your outing date on the calendar below:",
-            parse_mode="HTML",
+        await edit_or_reply_text(
+            query.message,
+            "⏱️ <b>Local Outpass</b>  ·  <code>1/5</code>\n<blockquote>📅 Select your outing date</blockquote>",
             reply_markup=cal_kb,
         )
         return
@@ -410,11 +437,9 @@ async def handle_outpass_callback(update: Update, context: ContextTypes.DEFAULT_
         flow["type"] = "days"
         now = datetime.now()
         cal_kb = create_calendar(now.year, now.month, prefix="outcal_home_out", min_date=now.date())
-        await query.edit_message_text(
-            "🏡 <b>Home Outing — Step 1 of 5</b>\n\n"
-            "📅 <b>Select Departure Date:</b>\n"
-            "Tap your departure date on the calendar below:",
-            parse_mode="HTML",
+        await edit_or_reply_text(
+            query.message,
+            "🏡 <b>Home Outpass</b>  ·  <code>1/5</code>\n<blockquote>🛫 Select departure date</blockquote>",
             reply_markup=cal_kb,
         )
         return
@@ -433,12 +458,11 @@ async def handle_outpass_callback(update: Update, context: ContextTypes.DEFAULT_
             return
         if action == "sel":
             flow["date"] = payload  # YYYY-MM-DD
-            await query.edit_message_text(
-                f"⏱️ <b>Local Outing — Out Date & Time</b>\n\n"
-                f"📅 Date: <b>{_friendly_date(payload)}</b>\n\n"
-                f"⏰ <b>Select Departure Hour:</b>\n"
-                f"Tap your departure hour below (0:00 — 23:00):",
-                parse_mode="HTML",
+            await edit_or_reply_text(
+                query.message,
+                f"⏱️ <b>Local Outpass</b>  ·  <code>2/5</code>\n"
+                f"<blockquote>📅 <b>{_friendly_date(payload)}</b>\n"
+                f"🛫 Departure hour</blockquote>",
                 reply_markup=create_hour_picker("loc_out", payload),
             )
             return
@@ -457,12 +481,11 @@ async def handle_outpass_callback(update: Update, context: ContextTypes.DEFAULT_
             return
         if action == "sel":
             flow["out_date"] = payload  # YYYY-MM-DD
-            await query.edit_message_text(
-                f"🏡 <b>Home Outing — Out Date & Time</b>\n\n"
-                f"📅 Date: <b>{_friendly_date(payload)}</b>\n\n"
-                f"⏰ <b>Select Departure Hour:</b>\n"
-                f"Tap your departure hour below (0:00 — 23:00):",
-                parse_mode="HTML",
+            await edit_or_reply_text(
+                query.message,
+                f"🏡 <b>Home Outpass</b>  ·  <code>2/5</code>\n"
+                f"<blockquote>🛫 <b>{_friendly_date(payload)}</b>\n"
+                f"⏰ Departure hour</blockquote>",
                 reply_markup=create_hour_picker("home_out", payload),
             )
             return
@@ -479,12 +502,11 @@ async def handle_outpass_callback(update: Update, context: ContextTypes.DEFAULT_
             return
         if action == "sel":
             flow["in_date"] = payload  # YYYY-MM-DD
-            await query.edit_message_text(
-                f"🏡 <b>Home Outing — In Date & Time</b>\n\n"
-                f"📅 Return Date: <b>{_friendly_date(payload)}</b>\n\n"
-                f"⏰ <b>Select Return Hour:</b>\n"
-                f"Tap your expected return hour below (0:00 — 23:00):",
-                parse_mode="HTML",
+            await edit_or_reply_text(
+                query.message,
+                f"🏡 <b>Home Outpass</b>  ·  <code>4/5</code>\n"
+                f"<blockquote>🛫 <code>{_friendly_date(flow.get('out_date', ''))} {_format_time_friendly(flow.get('out_time', ''))}</code>\n"
+                f"🛬 <b>{_friendly_date(payload)}</b> · Return hour</blockquote>",
                 reply_markup=create_hour_picker("home_in", payload),
             )
             return
@@ -492,19 +514,52 @@ async def handle_outpass_callback(update: Update, context: ContextTypes.DEFAULT_
     # ==========================================
     # 4. HOUR & MINUTE PICKERS (ERP STYLE)
     # ==========================================
+    if data.startswith("outpass:back_cal:"):
+        step = data.split(":")[2]
+        now = datetime.now()
+        if step == "loc_out":
+            cal_kb = create_calendar(now.year, now.month, prefix="outcal_local", min_date=now.date())
+            await edit_or_reply_text(
+                query.message,
+                "⏱️ <b>Local Outpass</b>  ·  <code>1/5</code>\n<blockquote>📅 Select your outing date</blockquote>",
+                reply_markup=cal_kb,
+            )
+        elif step == "loc_in":
+            d_str = flow.get("date", str(now.date()))
+            await edit_or_reply_text(
+                query.message,
+                f"⏱️ <b>Local Outpass</b>  ·  <code>2/5</code>\n<blockquote>📅 <b>{_friendly_date(d_str)}</b>\n🛫 Departure hour</blockquote>",
+                reply_markup=create_hour_picker("loc_out", d_str),
+            )
+        elif step == "home_out":
+            cal_kb = create_calendar(now.year, now.month, prefix="outcal_home_out", min_date=now.date())
+            await edit_or_reply_text(
+                query.message,
+                "🏡 <b>Home Outpass</b>  ·  <code>1/5</code>\n<blockquote>🛫 Select departure date</blockquote>",
+                reply_markup=cal_kb,
+            )
+        elif step == "home_in":
+            out_d = datetime.strptime(flow.get("out_date", str(now.date())), "%Y-%m-%d").date()
+            in_cal_kb = create_calendar(out_d.year, out_d.month, prefix="outcal_home_in", min_date=out_d)
+            await edit_or_reply_text(
+                query.message,
+                f"🏡 <b>Home Outpass</b>  ·  <code>3/5</code>\n<blockquote>🛫 <code>{_friendly_date(flow.get('out_date', ''))} {_format_time_friendly(flow.get('out_time', ''))}</code>\n📅 Return date</blockquote>",
+                reply_markup=in_cal_kb,
+            )
+        return
+
     if data.startswith("outpass:hr:"):
         parts = data.split(":")
         step = parts[2]
         hour = int(parts[3])
         flow[f"{step}_hour"] = hour
         date_str = flow.get("out_date" if "out" in step else "in_date") or flow.get("date", str(date.today()))
-        title = "Out Date & Time" if "out" in step else "In Date & Time"
-        await query.edit_message_text(
-            f"⏰ <b>{title}</b>\n\n"
-            f"📅 Date: <b>{_friendly_date(date_str)}</b>\n"
-            f"🕐 Selected Hour: <b>{hour}:00</b>\n\n"
-            f"⏱️ <b>Select Exact Minute:</b>",
-            parse_mode="HTML",
+        kind = "Out Time" if "out" in step else "Return Time"
+        await edit_or_reply_text(
+            query.message,
+            f"⏱️ <b>{kind}</b>\n"
+            f"<blockquote>📅 <b>{_friendly_date(date_str)}</b>\n"
+            f"🕐 <code>{hour:02d}:__</code> · Select minutes</blockquote>",
             reply_markup=create_minute_picker(step, hour, date_str),
         )
         return
@@ -512,13 +567,12 @@ async def handle_outpass_callback(update: Update, context: ContextTypes.DEFAULT_
     if data.startswith("outpass:back_hr:"):
         step = data.split(":")[2]
         date_str = flow.get("out_date" if "out" in step else "in_date") or flow.get("date", str(date.today()))
-        title = "Out Date & Time" if "out" in step else "In Date & Time"
-        await query.edit_message_text(
-            f"⏰ <b>{title}</b>\n\n"
-            f"📅 Date: <b>{_friendly_date(date_str)}</b>\n\n"
-            f"🕐 <b>Select Hour:</b>\n"
-            f"Tap your hour below (0:00 — 23:00):",
-            parse_mode="HTML",
+        kind = "Out Time" if "out" in step else "Return Time"
+        await edit_or_reply_text(
+            query.message,
+            f"⏱️ <b>{kind}</b>\n"
+            f"<blockquote>📅 <b>{_friendly_date(date_str)}</b>\n"
+            f"🕐 Select hour</blockquote>",
             reply_markup=create_hour_picker(step, date_str),
         )
         return
@@ -532,12 +586,11 @@ async def handle_outpass_callback(update: Update, context: ContextTypes.DEFAULT_
             flow["out_time"] = time_str
             out_d = datetime.strptime(flow["out_date"], "%Y-%m-%d").date()
             in_cal_kb = create_calendar(out_d.year, out_d.month, prefix="outcal_home_in", min_date=out_d)
-            await query.edit_message_text(
-                f"🏡 <b>Home Outing — Step 3 of 5</b>\n\n"
-                f"🛫 <b>Out Date & Time:</b> <code>{_friendly_date(flow['out_date'])} {_format_time_friendly(time_str)}</code>\n\n"
-                f"📅 <b>Select Return Date (In-Date):</b>\n"
-                f"Tap your expected return date on the calendar below:",
-                parse_mode="HTML",
+            await edit_or_reply_text(
+                query.message,
+                f"🏡 <b>Home Outpass</b>  ·  <code>3/5</code>\n"
+                f"<blockquote>🛫 <code>{_friendly_date(flow['out_date'])} {_format_time_friendly(time_str)}</code>\n"
+                f"📅 Return date</blockquote>",
                 reply_markup=in_cal_kb,
             )
             return
@@ -547,42 +600,35 @@ async def handle_outpass_callback(update: Update, context: ContextTypes.DEFAULT_
             in_date = flow.get("in_date", "")
             out_time = flow.get("out_time", "00:00:00")
             if in_date == out_date and time_str <= out_time:
-                try:
-                    await query.answer("⚠️ Return time must be after departure time on the same day!", show_alert=True)
-                except Exception:
-                    pass
-                await query.edit_message_text(
-                    f"⚠️ <b>Invalid Return Time</b>\n\n"
-                    f"On the same departure day (<code>{_friendly_date(in_date)}</code>), Return Time (<code>{_format_time_friendly(time_str)}</code>) must be later than Out Time (<code>{_format_time_friendly(out_time)}</code>).\n\n"
-                    f"⏰ <b>Please select a valid Return Hour:</b>",
-                    parse_mode="HTML",
+                ack_callback_background(query, "⚠️ Return time must be after departure time on the same day!", show_alert=True)
+                await edit_or_reply_text(
+                    query.message,
+                    f"⚠️ <b>Invalid Return Time</b>\n"
+                    f"<blockquote>Must be after <code>{_format_time_friendly(out_time)}</code> on {_friendly_date(in_date)}</blockquote>",
                     reply_markup=create_hour_picker("home_in", in_date),
                 )
                 return
 
+            ack_callback_background(query)
             flow["in_time"] = time_str
             context.user_data["login_state"] = STATE_WAITING_OUTPASS_REASON
-            buttons = [[InlineKeyboardButton("❌ Cancel Outpass", callback_data="outpass:cancel")]]
-            await query.edit_message_text(
-                f"🏠 <b>Home Outing — Step 5 of 5</b>\n\n"
-                f"🛫 <b>Out Date & Time:</b> <code>{_friendly_date(flow['out_date'])} {_format_time_friendly(flow['out_time'])}</code>\n"
-                f"🛬 <b>In Date & Time:</b> <code>{_friendly_date(flow['in_date'])} {_format_time_friendly(time_str)}</code>\n\n"
-                f"✍️ <b>Reason for Outing:</b>\n"
-                f"Please <b>type your reason</b> directly in this chat and send it:",
-                parse_mode="HTML",
-                reply_markup=InlineKeyboardMarkup(buttons),
+            await edit_or_reply_text(
+                query.message,
+                f"🏡 <b>Home Outpass</b>  ·  <code>5/5</code>\n"
+                f"<blockquote>🛫 <code>{_friendly_date(flow['out_date'])} {_format_time_friendly(flow['out_time'])}</code>\n"
+                f"🛬 <code>{_friendly_date(flow['in_date'])} {_format_time_friendly(time_str)}</code></blockquote>\n"
+                f"✍️ <b>Reason</b>  <i>(tap a preset or type in chat)</i>",
+                reply_markup=_build_reason_keyboard(),
             )
             return
 
         if step == "loc_out":
             flow["out_time"] = time_str
-            await query.edit_message_text(
-                f"⏱️ <b>Local Outing — Step 3 of 5</b>\n\n"
-                f"📅 Date: <b>{_friendly_date(flow.get('date', ''))}</b>\n"
-                f"⏰ Out Time: <b>{_format_time_friendly(time_str)}</b>\n\n"
-                f"🕐 <b>Select Return Hour (In-Time):</b>\n"
-                f"Tap your return hour below (0:00 — 23:00):",
-                parse_mode="HTML",
+            await edit_or_reply_text(
+                query.message,
+                f"⏱️ <b>Local Outpass</b>  ·  <code>3/5</code>\n"
+                f"<blockquote>📅 <b>{_friendly_date(flow.get('date', ''))}</b>\n"
+                f"🛫 <code>{_format_time_friendly(time_str)}</code>  ➔  Return hour</blockquote>",
                 reply_markup=create_hour_picker("loc_in", flow.get("date", "")),
             )
             return
@@ -591,21 +637,16 @@ async def handle_outpass_callback(update: Update, context: ContextTypes.DEFAULT_
             out_time = flow.get("out_time", "00:00:00")
             if time_str <= out_time:
                 date_str = flow.get("date", "")
-                try:
-                    await query.answer("⚠️ Return time must be after departure time!", show_alert=True)
-                except Exception:
-                    pass
-                await query.edit_message_text(
-                    f"⚠️ <b>Invalid Return Time</b>\n\n"
-                    f"Return time (<code>{_format_time_friendly(time_str)}</code>) cannot be earlier than or equal to departure time (<code>{_format_time_friendly(out_time)}</code>).\n\n"
-                    f"📅 Date: <b>{_friendly_date(date_str)}</b>\n"
-                    f"⏰ Out Time: <b>{_format_time_friendly(out_time)}</b>\n\n"
-                    f"🕐 <b>Please select a valid Return Hour:</b>",
-                    parse_mode="HTML",
+                ack_callback_background(query, "⚠️ Return time must be after departure time!", show_alert=True)
+                await edit_or_reply_text(
+                    query.message,
+                    f"⚠️ <b>Invalid Return Time</b>\n"
+                    f"<blockquote>Must be after <code>{_format_time_friendly(out_time)}</code></blockquote>",
                     reply_markup=create_hour_picker("loc_in", date_str),
                 )
                 return
 
+            ack_callback_background(query)
             flow["in_time"] = time_str
             await _show_meals_keyboard(query, flow)
             return
@@ -619,15 +660,13 @@ async def handle_outpass_callback(update: Update, context: ContextTypes.DEFAULT_
 
     if data == "outpass:meals_done":
         context.user_data["login_state"] = STATE_WAITING_OUTPASS_REASON
-        buttons = [[InlineKeyboardButton("❌ Cancel Outpass", callback_data="outpass:cancel")]]
-        await query.edit_message_text(
-            f"⏱️ <b>Local Outing — Step 5 of 5</b>\n\n"
-            f"📅 <b>Date:</b> <code>{_friendly_date(flow.get('date', ''))}</code>\n"
-            f"⏰ <b>Timing:</b> <code>{_format_time_friendly(flow.get('out_time'))} ➔ {_format_time_friendly(flow.get('in_time'))}</code>\n\n"
-            f"✍️ <b>Reason for Outing:</b>\n"
-            f"Please <b>type your reason</b> directly in this chat and send it:",
-            parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup(buttons),
+        await edit_or_reply_text(
+            query.message,
+            f"⏱️ <b>Local Outpass</b>  ·  <code>5/5</code>\n"
+            f"<blockquote>📅 <b>{_friendly_date(flow.get('date', ''))}</b>\n"
+            f"🕒 <code>{_format_time_friendly(flow.get('out_time'))}</code>  ➔  <code>{_format_time_friendly(flow.get('in_time'))}</code></blockquote>\n"
+            f"✍️ <b>Reason</b>  <i>(tap a preset or type in chat)</i>",
+            reply_markup=_build_reason_keyboard(),
         )
         return
 
@@ -646,20 +685,20 @@ async def handle_outpass_callback(update: Update, context: ContextTypes.DEFAULT_
     # ==========================================
     if data == "outpass:confirm_local":
         if not flow:
-            await query.edit_message_text("❌ <b>Session expired.</b> Please apply again via /outpass.", parse_mode="HTML")
+            ack_callback_background(query)
+            await edit_or_reply_text(query.message, "❌ <b>Session expired.</b> Please apply again via /outpass.")
             return
 
         async with user_concurrency.task_guard(uid) as acquired:
             if not acquired:
-                try:
-                    await query.answer("⏳ Outpass submission in progress. Please wait...", show_alert=True)
-                except Exception:
-                    pass
+                ack_callback_background(query, "⏳ Outpass submission in progress. Please wait...", show_alert=True)
                 return
+
+            ack_callback_background(query)
 
             # Pop flow immediately to prevent any race conditions or double submissions
             context.user_data.pop("outpass_flow", None)
-            await query.edit_message_text("⏳ <b>Submitting Local Outpass to Warden...</b>", parse_mode="HTML")
+            await edit_or_reply_text(query.message, "⏳ <b>Submitting Local Outpass to Warden...</b>")
 
             date_str = flow.get("date")
             out_time = flow.get("out_time")
@@ -721,44 +760,31 @@ async def handle_outpass_callback(update: Update, context: ContextTypes.DEFAULT_
                     outpasses = _test_outpass_store.get(uid, [])
 
                 status_card = format_outpass_history_message(outpasses)
-                buttons = [
-                    [
-                        InlineKeyboardButton("🔄 Refresh Status", callback_data="outpass:refresh"),
-                        InlineKeyboardButton("➕ Apply New Outpass", callback_data="outpass:start"),
-                    ]
-                ]
-                if uid in _test_outpass_store:
-                    buttons.append([
-                        InlineKeyboardButton("🧪 Toggle Status (Approved ⇄ Pending)", callback_data="outpass:toggle_test_status")
-                    ])
-                    buttons.append([
-                        InlineKeyboardButton("🗑️ Clear / Reset Test Pass", callback_data="outpass:clear_test_status")
-                    ])
-                await query.edit_message_text(
-                    f"✅ <b>Outpass Submitted & Applied Successfully!</b>\n\n{status_card}",
-                    parse_mode="HTML",
-                    reply_markup=InlineKeyboardMarkup(buttons),
+                await edit_or_reply_text(
+                    query.message,
+                    f"✅ <b>Outpass Applied</b>\n\n{status_card}",
+                    reply_markup=_build_outpass_status_keyboard(uid, outpasses),
                 )
             else:
-                await query.edit_message_text(f"❌ <b>Outpass Failed:</b>\n{html_lib.escape(msg)}", parse_mode="HTML")
+                await edit_or_reply_text(query.message, f"❌ <b>Outpass Failed:</b>\n{html_lib.escape(msg)}")
             return
 
     if data == "outpass:confirm_home":
         if not flow:
-            await query.edit_message_text("❌ <b>Session expired.</b> Please apply again via /outpass.", parse_mode="HTML")
+            ack_callback_background(query)
+            await edit_or_reply_text(query.message, "❌ <b>Session expired.</b> Please apply again via /outpass.")
             return
 
         async with user_concurrency.task_guard(uid) as acquired:
             if not acquired:
-                try:
-                    await query.answer("⏳ Outpass submission in progress. Please wait...", show_alert=True)
-                except Exception:
-                    pass
+                ack_callback_background(query, "⏳ Outpass submission in progress. Please wait...", show_alert=True)
                 return
+
+            ack_callback_background(query)
 
             # Pop flow immediately to prevent any race conditions or double submissions
             context.user_data.pop("outpass_flow", None)
-            await query.edit_message_text("⏳ <b>Submitting Home Outpass to Warden...</b>", parse_mode="HTML")
+            await edit_or_reply_text(query.message, "⏳ <b>Submitting Home Outpass...</b>")
 
             out_dt = f"{flow.get('out_date')} {flow.get('out_time')}"
             in_dt = f"{flow.get('in_date')} {flow.get('in_time')}"
@@ -816,50 +842,34 @@ async def handle_outpass_callback(update: Update, context: ContextTypes.DEFAULT_
                     outpasses = _test_outpass_store.get(uid, [])
 
                 status_card = format_outpass_history_message(outpasses)
-                buttons = [
-                    [
-                        InlineKeyboardButton("🔄 Refresh Status", callback_data="outpass:refresh"),
-                        InlineKeyboardButton("➕ Apply New Outpass", callback_data="outpass:start"),
-                    ]
-                ]
-                if uid in _test_outpass_store:
-                    buttons.append([
-                        InlineKeyboardButton("🧪 Toggle Status (Approved ⇄ Pending)", callback_data="outpass:toggle_test_status")
-                    ])
-                    buttons.append([
-                        InlineKeyboardButton("🗑️ Clear / Reset Test Pass", callback_data="outpass:clear_test_status")
-                    ])
-                await query.edit_message_text(
-                    f"✅ <b>Outpass Submitted & Applied Successfully!</b>\n\n{status_card}",
-                    parse_mode="HTML",
-                    reply_markup=InlineKeyboardMarkup(buttons),
+                await edit_or_reply_text(
+                    query.message,
+                    f"✅ <b>Outpass Applied</b>\n\n{status_card}",
+                    reply_markup=_build_outpass_status_keyboard(uid, outpasses),
                 )
             else:
-                await query.edit_message_text(f"❌ <b>Outpass Failed:</b>\n{html_lib.escape(msg)}", parse_mode="HTML")
+                await edit_or_reply_text(query.message, f"❌ <b>Outpass Failed:</b>\n{html_lib.escape(msg)}")
             return
 
 
 async def _show_meals_keyboard(query, flow: dict, is_edit_markup_only: bool = False) -> None:
     meals = flow.setdefault("meals", {"breakfast": "NO", "lunch": "NO", "snack": "NO", "dinner": "NO"})
 
-    def _mark(val):
-        return "✅ YES" if val == "YES" else "❌ NO"
+    def _meal_btn(label: str, key: str) -> InlineKeyboardButton:
+        is_yes = meals.get(key, "NO") == "YES"
+        return InlineKeyboardButton(
+            f"✓ {label}" if is_yes else label,
+            callback_data=f"outpass:toggle_meal:{key}",
+            style=KeyboardButtonStyle.SUCCESS if is_yes else None,
+        )
 
     buttons = [
+        [_meal_btn("Breakfast", "breakfast"), _meal_btn("Lunch", "lunch")],
+        [_meal_btn("Snack", "snack"), _meal_btn("Dinner", "dinner")],
         [
-            InlineKeyboardButton(f"🍞 Breakfast: {_mark(meals['breakfast'])}", callback_data="outpass:toggle_meal:breakfast"),
-            InlineKeyboardButton(f"🍛 Lunch: {_mark(meals['lunch'])}", callback_data="outpass:toggle_meal:lunch"),
+            InlineKeyboardButton("Next ›", callback_data="outpass:meals_done", style=KeyboardButtonStyle.PRIMARY),
+            InlineKeyboardButton("Cancel", callback_data="outpass:cancel", style=KeyboardButtonStyle.DANGER),
         ],
-        [
-            InlineKeyboardButton(f"☕ Snack: {_mark(meals['snack'])}", callback_data="outpass:toggle_meal:snack"),
-            InlineKeyboardButton(f"🍽️ Dinner: {_mark(meals['dinner'])}", callback_data="outpass:toggle_meal:dinner"),
-        ],
-        [
-            InlineKeyboardButton("➡️ Next (Reason) ➔", callback_data="outpass:meals_done")
-        ],
-        [
-            InlineKeyboardButton("❌ Cancel Outpass", callback_data="outpass:cancel")
-        ]
     ]
 
     kb = InlineKeyboardMarkup(buttons)
@@ -867,13 +877,12 @@ async def _show_meals_keyboard(query, flow: dict, is_edit_markup_only: bool = Fa
         await query.edit_message_reply_markup(reply_markup=kb)
     else:
         text = (
-            f"⏱️ <b>Local Outing — Step 4 of 5</b>\n\n"
-            f"📅 Date: <b>{_friendly_date(flow.get('date', ''))}</b>\n"
-            f"⏰ Timing: <b>{_format_time_friendly(flow.get('out_time'))} ➔ {_format_time_friendly(flow.get('in_time'))}</b>\n\n"
-            f"🍽️ <b>Mess Meals Preference:</b>\n"
-            f"Tap to toggle which meals you will eat in the hostel:"
+            f"⏱️ <b>Local Outpass</b>  ·  <code>4/5</code>\n"
+            f"<blockquote>📅 <b>{_friendly_date(flow.get('date', ''))}</b>\n"
+            f"🕒 <code>{_format_time_friendly(flow.get('out_time'))}</code>  ➔  <code>{_format_time_friendly(flow.get('in_time'))}</code></blockquote>\n"
+            f"🍽️ <b>Mess Meals</b>"
         )
-        await query.edit_message_text(text, parse_mode="HTML", reply_markup=kb)
+        await edit_or_reply_text(query.message, text, reply_markup=kb)
 
 
 async def _show_confirmation_review(message, flow: dict) -> None:
@@ -881,40 +890,36 @@ async def _show_confirmation_review(message, flow: dict) -> None:
     reason_escaped = html_lib.escape(str(flow.get("reason", "Outing")))
     if op_type == "hours":
         meals = flow.get("meals", {})
-        meals_str = f"Breakfast: {meals.get('breakfast', 'NO')}, Lunch: {meals.get('lunch', 'NO')}, Snack: {meals.get('snack', 'NO')}, Dinner: {meals.get('dinner', 'NO')}"
+        active_meals = [k.capitalize() for k in ("breakfast", "lunch", "snack", "dinner") if meals.get(k) == "YES"]
+        meals_summary = ", ".join(active_meals) if active_meals else "None"
         text = (
-            "🏠 <b>Review Outpass Application</b>\n"
-            "━━━━━━━━━━━━━━━━━━━\n"
-            "• <b>Category:</b> ⏱️ Local Outing (Hours)\n"
-            f"• <b>Date:</b> <code>{_friendly_date(flow.get('date', ''))}</code>\n"
-            f"• <b>Out Date & Time:</b> <code>{_friendly_date(flow.get('date', ''))} {_format_time_friendly(flow.get('out_time'))}</code>\n"
-            f"• <b>In Date & Time:</b> <code>{_friendly_date(flow.get('date', ''))} {_format_time_friendly(flow.get('in_time'))}</code>\n"
-            f"• <b>Reason:</b> <i>{reason_escaped}</i>\n"
-            f"• <b>Mess:</b> {meals_str}\n\n"
-            "⚠️ <b>Note:</b> Your outpass is <b>NOT</b> applied yet.\n"
-            "👉 Press <b>Submit Outpass</b> below to officially apply:"
+            "🏠 <b>Confirm Local Outpass</b>\n"
+            f"<blockquote>📅 <b>{_friendly_date(flow.get('date', ''))}</b>\n"
+            f"🕒 <code>{_format_time_friendly(flow.get('out_time'))}</code>  ➔  <code>{_format_time_friendly(flow.get('in_time'))}</code>\n"
+            f"📝 <i>{reason_escaped}</i>\n"
+            f"🍽️ <b>Mess:</b> {meals_summary}</blockquote>"
         )
         buttons = [
-            [InlineKeyboardButton("✅ Submit Outpass", callback_data="outpass:confirm_local")],
-            [InlineKeyboardButton("❌ Cancel Outpass", callback_data="outpass:cancel")],
+            [
+                InlineKeyboardButton("✓ Submit Outpass", callback_data="outpass:confirm_local", style=KeyboardButtonStyle.SUCCESS),
+                InlineKeyboardButton("Cancel", callback_data="outpass:cancel", style=KeyboardButtonStyle.DANGER),
+            ],
         ]
     else:
         text = (
-            "🏠 <b>Review Outpass Application</b>\n"
-            "━━━━━━━━━━━━━━━━━━━\n"
-            "• <b>Category:</b> 🏡 Home Outing (Days)\n"
-            f"• <b>Out Date & Time:</b> <code>{_friendly_date(flow.get('out_date', ''))} {_format_time_friendly(flow.get('out_time'))}</code>\n"
-            f"• <b>In Date & Time:</b> <code>{_friendly_date(flow.get('in_date', ''))} {_format_time_friendly(flow.get('in_time'))}</code>\n"
-            f"• <b>Reason:</b> <i>{reason_escaped}</i>\n\n"
-            "⚠️ <b>Note:</b> Your outpass is <b>NOT</b> applied yet.\n"
-            "👉 Press <b>Submit Outpass</b> below to officially apply:"
+            "🏠 <b>Confirm Home Outpass</b>\n"
+            f"<blockquote>🛫 <code>{_friendly_date(flow.get('out_date', ''))} {_format_time_friendly(flow.get('out_time'))}</code>\n"
+            f"🛬 <code>{_friendly_date(flow.get('in_date', ''))} {_format_time_friendly(flow.get('in_time'))}</code>\n"
+            f"📝 <i>{reason_escaped}</i></blockquote>"
         )
         buttons = [
-            [InlineKeyboardButton("✅ Submit Outpass", callback_data="outpass:confirm_home")],
-            [InlineKeyboardButton("❌ Cancel Outpass", callback_data="outpass:cancel")],
+            [
+                InlineKeyboardButton("✓ Submit Outpass", callback_data="outpass:confirm_home", style=KeyboardButtonStyle.SUCCESS),
+                InlineKeyboardButton("Cancel", callback_data="outpass:cancel", style=KeyboardButtonStyle.DANGER),
+            ],
         ]
 
-    await message.edit_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(buttons))
+    await edit_or_reply_text(message, text, reply_markup=InlineKeyboardMarkup(buttons))
 
 
 async def handle_outpass_text_reason(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:

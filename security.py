@@ -395,6 +395,67 @@ def sanitize_user_error(exc: Exception, default_message: str = "An unexpected er
     return raw_str
 
 
+def ack_callback_background(query, text: Optional[str] = None, show_alert: bool = False) -> None:
+    """Acknowledge a Telegram callback query concurrently without delaying UI edits."""
+    async def _ack() -> None:
+        try:
+            await query.answer(text=text, show_alert=show_alert)
+        except Exception:
+            pass
+
+    asyncio.create_task(_ack())
+
+
+def send_typing_background(bot, chat_id: Optional[int], action) -> None:
+    """Dispatch Telegram chat action concurrently without delaying command execution."""
+    if not chat_id:
+        return
+
+    async def _send() -> None:
+        try:
+            await bot.send_chat_action(chat_id=chat_id, action=action)
+        except Exception:
+            pass
+
+    asyncio.create_task(_send())
+
+
+async def edit_or_reply_text(
+    message,
+    text: str,
+    *,
+    reply_markup=None,
+    parse_mode: Optional[str] = "HTML",
+    disable_web_page_preview: Optional[bool] = None,
+) -> None:
+    """Safely update a message with text, replacing legacy photo cards cleanly."""
+    if message is None:
+        return
+
+    kwargs = {}
+    if parse_mode:
+        kwargs["parse_mode"] = parse_mode
+    if reply_markup is not None:
+        kwargs["reply_markup"] = reply_markup
+    if disable_web_page_preview is not None:
+        kwargs["disable_web_page_preview"] = disable_web_page_preview
+
+    if getattr(message, "photo", None):
+        await message.reply_text(text, **kwargs)
+        try:
+            await message.delete()
+        except Exception:
+            pass
+        return
+
+    try:
+        await message.edit_text(text, **kwargs)
+    except Exception as exc:
+        if "message is not modified" in str(exc).lower():
+            return
+        raise
+
+
 def validate_input_length(text: Optional[str], max_length: int = MAX_INPUT_LENGTH) -> bool:
     """Verify input string does not exceed safe buffer thresholds."""
     if not text:

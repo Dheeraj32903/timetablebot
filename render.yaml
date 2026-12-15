@@ -5,6 +5,7 @@ services:
     plan: free
     buildCommand: pip install -r requirements.txt
     startCommand: python bot.py
+    healthCheckPath: /health
     envVars:
       - key: TELEGRAM_BOT_TOKEN
         sync: false
@@ -21,9 +22,9 @@ services:
       - key: MORNING_TIMETABLE_MINUTE
         value: "0"
       - key: ERP_ACADEMIC_YEAR
-        value: ""
+        value: "29"
       - key: ERP_SEMESTER_ID
-        value: ""
+        value: "2"
 
 
 

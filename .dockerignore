@@ -16,9 +16,16 @@ timetablebot.db
 *.log
 *.html
 data/
+.pytest_cache
 scratch/
 .DS_Store
 *results.json
+benchmark_suite.py
+benchmark_*.html
+benchmark_*.json
+test_*.py
+README.md
+*.md
 *.bak
 *.backup
 *backup*.py

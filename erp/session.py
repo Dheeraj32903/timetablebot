@@ -10,9 +10,12 @@ from urllib.parse import unquote
 
 import config
 import storage
-from erp.client import auto_login, fetch_timetable, reset_user_client
+from erp.client import auto_login, fetch_course_catalog, fetch_timetable, reset_user_client
+from parser.timetable import find_unknown_course_codes, register_course_titles
 
 logger = logging.getLogger(__name__)
+_CATALOG_LOOKUP_TTL_SECONDS = 21600
+_attempted_catalog_codes: dict[str, float] = {}
 
 
 def _normalize_cookies(cookies) -> dict:
@@ -97,8 +100,11 @@ async def perform_login(
                 raise RuntimeError("ERP server is temporarily rate-limiting requests (429 Too Many Requests). Please wait 2-3 minutes before trying /login again.")
 
             if attempt < retries:
-                # Never rush: space out attempts with 2s-4s gentle backoff & jitter
-                delay = 2.0 + (attempt * 0.75) + random.uniform(0.5, 1.5)
+                # Fast retry on early OCR misses for low interactive latency; pace later attempts.
+                if attempt <= 2:
+                    delay = 0.35 + (attempt * 0.35) + random.uniform(0.1, 0.25)
+                else:
+                    delay = 1.5 + (attempt * 0.5) + random.uniform(0.3, 0.8)
                 logger.warning(
                     "ERP login attempt %d/%d for user %s failed: %s. Pausing %.2fs before retrying...",
                     attempt,
@@ -120,21 +126,22 @@ async def _do_fetch_timetable(
     priority: int = 1,
     metric: Optional[object] = None,
 ) -> str:
-    """Internal helper to execute the timetable HTTP request."""
+    """Internal helper to execute the timetable HTTP request and enrich unknown course titles."""
     academic_year_code = config.ERP_ACADEMIC_YEAR or ""
     semester_id = config.ERP_SEMESTER_ID or ""
     url = config.ERP_TIMETABLE_URL
-    if not config.ERP_ACADEMIC_YEAR and "academicyear%5D=" in url:
-        match = re.search(r"academicyear%5D=(\d+)", url)
+    if not academic_year_code:
+        match = re.search(r"(?:%5B|\[)academicyear(?:%5D|\])=(\d+)", url, re.IGNORECASE)
         if match:
             academic_year_code = match.group(1)
-    if not config.ERP_SEMESTER_ID and "semesterid%5D=" in url:
-        match = re.search(r"semesterid%5D=(\d+)", url)
+    if not semester_id:
+        match = re.search(r"(?:%5B|\[)semesterid(?:%5D|\])=(\d+)", url, re.IGNORECASE)
         if match:
             semester_id = match.group(1)
 
+    req_cookies = _cookies_for_request(cookies)
     html = await fetch_timetable(
-        _cookies_for_request(cookies),
+        req_cookies,
         csrf_token or "",
         academic_year_code,
         semester_id,
@@ -149,6 +156,35 @@ async def _do_fetch_timetable(
     lower_html = html.lower()
     if "loginform" in lower_html or 'name="login-form"' in lower_html or "captcha" in lower_html:
         raise RuntimeError("ERP returned the login page. Session expired.")
+
+    # Dynamically resolve any course codes not yet in the curated or runtime catalog.
+    unknown_codes = find_unknown_course_codes(html)
+    if unknown_codes:
+        now = time.time()
+        unattempted = [
+            code for code in unknown_codes
+            if (now - _attempted_catalog_codes.get(code, 0.0)) >= _CATALOG_LOOKUP_TTL_SECONDS
+        ]
+        if unattempted:
+            for code in unattempted:
+                _attempted_catalog_codes[code] = now
+            try:
+                catalog = await fetch_course_catalog(
+                    req_cookies,
+                    academic_year_code,
+                    semester_id,
+                    priority=priority,
+                )
+                if catalog:
+                    added = register_course_titles(catalog)
+                    logger.info(
+                        "Dynamically learned %d course title(s) from ERP handouts for AY=%s Sem=%s",
+                        added,
+                        academic_year_code,
+                        semester_id,
+                    )
+            except Exception as exc:
+                logger.debug("Optional dynamic course catalog lookup skipped: %s", exc)
 
     return html
 

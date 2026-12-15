@@ -378,8 +378,8 @@ class LMSService:
             card_content = "\n".join(card_lines)
             subject_cards.append(f"<blockquote>{card_content}</blockquote>")
 
-        header = f"<b>KL LMS Pending Tasks ({len(tasks)})</b>\n━━━━━━━━━━━━━━━━━━━━━━\n"
-        footer = "\n\n<i>Click any task name to open the LMS submission page.</i>"
+        header = f"📚 <b>LMS Tasks</b>  ·  <code>{len(tasks)}</code>\n\n"
+        footer = ""
 
         messages = []
         current_chunk = []
@@ -408,7 +408,7 @@ class LMSService:
 
     @staticmethod
     def format_new_task_alert(task: LMSTask) -> str:
-        """Professional alert when a new assignment is posted with blockquote card styling."""
+        """Professional alert when a new assignment is posted."""
         c_name = html_lib.escape(clean_course_name(task.course_name))
         t_title = html_lib.escape(task.title)
         t_type = html_lib.escape(task.task_type)
@@ -423,15 +423,13 @@ class LMSService:
             f"  Due: {task.due_date_str} · <b>{task.time_left_str}</b>"
         )
         return (
-            "📢 <b>NEW TASK ASSIGNED!</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"<blockquote>{card_content}</blockquote>\n\n"
-            "<i>Complete it early to avoid last-minute portal rush.</i>"
+            "📢 <b>NEW TASK</b>\n"
+            f"<blockquote>{card_content}</blockquote>"
         )
 
     @staticmethod
     def format_2day_reminder_alert(task: LMSTask) -> str:
-        """Professional 48-hour deadline reminder with blockquote card styling."""
+        """Professional 48-hour deadline reminder."""
         c_name = html_lib.escape(clean_course_name(task.course_name))
         t_title = html_lib.escape(task.title)
         t_type = html_lib.escape(task.task_type)
@@ -446,15 +444,13 @@ class LMSService:
             f"  Due: {task.due_date_str} · <b>{task.time_left_str}</b>"
         )
         return (
-            "📢 <b>DEADLINE REMINDER (2 DAYS LEFT)</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"<blockquote>{card_content}</blockquote>\n\n"
-            "<i>Click the task name to open the LMS submission page.</i>"
+            "⏳ <b>DUE IN 2 DAYS</b>\n"
+            f"<blockquote>{card_content}</blockquote>"
         )
 
     @staticmethod
     def format_urgent_reminder_alert(task: LMSTask) -> str:
-        """Professional same-day closing alert with blockquote card styling."""
+        """Professional same-day closing alert."""
         c_name = html_lib.escape(clean_course_name(task.course_name))
         t_title = html_lib.escape(task.title)
         t_type = html_lib.escape(task.task_type)
@@ -469,8 +465,6 @@ class LMSService:
             f"  Closes: {task.due_date_str} · <b>{task.time_left_str}</b>"
         )
         return (
-            "📢 <b>URGENT: DUE TODAY</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"<blockquote>{card_content}</blockquote>\n\n"
-            "<i>Click the task name to submit on LMS now.</i>"
+            "🚨 <b>DUE TODAY</b>\n"
+            f"<blockquote>{card_content}</blockquote>"
         )

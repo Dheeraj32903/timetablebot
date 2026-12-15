@@ -323,3 +323,63 @@ async def fetch_timetable(
             raise RuntimeError("ERP session expired or login required.")
 
         return response.text
+
+
+async def fetch_course_catalog(
+    cookies: dict,
+    academic_year_code: str = "",
+    semester_id: str = "",
+    priority: int = 1,
+) -> dict[str, str]:
+    """
+    Fetch {course_code: formatted_course_title} for the given academic year and semester
+    from ERP's student course handouts page using the authenticated session.
+    """
+    from parser.timetable import parse_course_catalog_html
+    from workload import workload_manager
+
+    handouts_url = (
+        f"{BASE_URL}/index.php?r=studentinfo%2Fstudentcoursemappingmasterinfoview%2Fgetstudentcourseshandouts"
+    )
+    headers = _get_headers()
+    headers["Referer"] = config.ERP_TIMETABLE_REFERER_URL
+    headers["Sec-Fetch-Site"] = "same-origin"
+
+    client = get_shared_erp_client(timeout=25.0)
+    async with workload_manager.erp_gate.priority_slot(priority=priority):
+        res, fresh_cookies = await _follow_redirects(
+            client, "GET", handouts_url, dict(cookies), headers=headers, timeout=25
+        )
+        res.raise_for_status()
+        if _is_login_failed(res):
+            raise RuntimeError("ERP session expired or login required.")
+
+        form_csrf_match = re.search(
+            r'id="acy_sem_form_stude".*?<input[^>]+name="_csrf"[^>]+value="([^"]+)"',
+            res.text,
+            re.IGNORECASE | re.DOTALL,
+        )
+        csrf = form_csrf_match.group(1) if form_csrf_match else _extract_csrf(res.text)
+        if not csrf:
+            return {}
+
+        ay = academic_year_code or config.ERP_ACADEMIC_YEAR
+        sem = semester_id or config.ERP_SEMESTER_ID
+        if not ay or not sem:
+            return {}
+
+        payload = {
+            "_csrf": csrf,
+            "DynamicModel[academicyear]": str(ay),
+            "DynamicModel[semester]": str(sem),
+        }
+        post_headers = dict(headers)
+        post_headers["Content-Type"] = "application/x-www-form-urlencoded"
+        post_headers["Referer"] = handouts_url
+        post_headers["Origin"] = BASE_URL
+
+        post_res, _ = await _follow_redirects(
+            client, "POST", handouts_url, fresh_cookies, data=payload, headers=post_headers, timeout=25
+        )
+        post_res.raise_for_status()
+        return parse_course_catalog_html(post_res.text)
