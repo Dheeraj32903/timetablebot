@@ -66,8 +66,9 @@ STATE_WAITING_LMS_PASSWORD = "waiting_lms_password"
 
 BOT_VERSION = "5.3.1"
 
-# Daily automatic morning timetable message job name.
+# Scheduled background job names.
 MORNING_TIMETABLE_JOB_NAME = "morning_timetable"
+LMS_ALERTS_JOB_NAME = "lms_alerts_checker"
 
 
 
