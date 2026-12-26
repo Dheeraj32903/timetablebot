@@ -213,14 +213,24 @@ def get_all_users() -> dict[str, dict]:
 # Session Storage Operations (Per-User)
 # ---------------------------------------------------------------------------
 
-def save_user_session(user_id: int, cookies: dict, csrf_token: Optional[str] = None) -> None:
+def save_user_session(
+    user_id: int,
+    cookies: dict,
+    csrf_token: Optional[str] = None,
+    username: Optional[str] = None,
+) -> None:
     """Save active ERP cookies and CSRF token for a specific Telegram user in MongoDB & memory cache."""
+    if not isinstance(cookies, dict) or not cookies:
+        logger.warning("Refused to save empty session cookies for user %s", user_id)
+        return
     uid = int(user_id)
     session_data = {
-        "cookies": cookies,
+        "cookies": dict(cookies),
         "csrf_token": csrf_token,
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
+    if username and str(username).strip():
+        session_data["username"] = str(username).strip()
     _session_cache[uid] = session_data
 
     try:

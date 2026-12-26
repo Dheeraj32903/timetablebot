@@ -10,7 +10,13 @@ from urllib.parse import unquote
 
 import config
 import storage
-from erp.client import auto_login, fetch_course_catalog, fetch_timetable, reset_user_client
+from erp.client import (
+    auto_login,
+    fetch_course_catalog,
+    fetch_timetable,
+    reset_user_client,
+    verify_erp_student_identity,
+)
 from parser.timetable import find_unknown_course_codes, register_course_titles
 
 logger = logging.getLogger(__name__)
@@ -30,19 +36,44 @@ def _normalize_cookies(cookies) -> dict:
     return {}
 
 
-def save_session(cookies: dict, csrf_token: Optional[str] = None, user_id: Optional[int] = None) -> None:
-    """Save session cookies strictly per-user in storage."""
+def save_session(
+    cookies: dict,
+    csrf_token: Optional[str] = None,
+    user_id: Optional[int] = None,
+    username: Optional[str] = None,
+) -> None:
+    """Save authenticated ERP session cookies (requiring PHPSESSID) strictly per user."""
     norm_cookies = _normalize_cookies(cookies)
+    if not norm_cookies.get("PHPSESSID"):
+        raise ValueError("Refusing to persist ERP session without PHPSESSID.")
     if user_id is not None:
-        storage.save_user_session(user_id, norm_cookies, csrf_token)
+        storage.save_user_session(user_id, norm_cookies, csrf_token, username=username)
 
 
-def load_session(user_id: Optional[int] = None) -> dict:
-    """Load active session strictly for the specified user."""
+def load_session(
+    user_id: Optional[int] = None,
+    expected_username: Optional[str] = None,
+) -> dict:
+    """
+    Load active ERP session strictly for the specified user.
+    Rejects incomplete sessions missing PHPSESSID or belonging to a different username.
+    """
     if user_id is not None:
         sess = storage.load_user_session(user_id)
         if sess and sess.get("cookies"):
-            sess["cookies"] = _normalize_cookies(sess["cookies"])
+            norm = _normalize_cookies(sess["cookies"])
+            if not norm.get("PHPSESSID"):
+                return {}
+            sess_user = str(sess.get("username") or "").strip()
+            if expected_username and sess_user and sess_user != str(expected_username).strip():
+                logger.warning(
+                    "Ignoring session for user %s bound to %s instead of %s",
+                    user_id,
+                    sess_user,
+                    str(expected_username).strip(),
+                )
+                return {}
+            sess["cookies"] = norm
             return sess
     return {}
 
@@ -90,7 +121,7 @@ async def perform_login(
             result = await auto_login(username, password, user_id=user_id)
             cookies = result["cookies"]
             csrf_token = result.get("csrf_token")
-            save_session(cookies, csrf_token, user_id=user_id)
+            save_session(cookies, csrf_token, user_id=user_id, username=username.strip())
             return {"cookies": cookies, "csrf_token": csrf_token}
         except Exception as exc:
             last_error = exc
@@ -125,6 +156,7 @@ async def _do_fetch_timetable(
     user_id: Optional[int] = None,
     priority: int = 1,
     metric: Optional[object] = None,
+    expected_username: Optional[str] = None,
 ) -> str:
     """Internal helper to execute the timetable HTTP request and enrich unknown course titles."""
     academic_year_code = config.ERP_ACADEMIC_YEAR or ""
@@ -157,6 +189,17 @@ async def _do_fetch_timetable(
     if "loginform" in lower_html or 'name="login-form"' in lower_html or "captcha" in lower_html:
         raise RuntimeError("ERP returned the login page. Session expired.")
 
+    if expected_username and not verify_erp_student_identity(html, expected_username):
+        logger.error(
+            "ERP session identity mismatch! user_id=%s expected=%s",
+            user_id,
+            str(expected_username).strip(),
+        )
+        if user_id is not None:
+            storage.delete_user_session(int(user_id))
+            reset_user_client(int(user_id))
+        raise RuntimeError("ERP returned timetable for a different student. Purging session.")
+
     # Dynamically resolve any course codes not yet in the curated or runtime catalog.
     unknown_codes = find_unknown_course_codes(html)
     if unknown_codes:
@@ -173,6 +216,7 @@ async def _do_fetch_timetable(
                     req_cookies,
                     academic_year_code,
                     semester_id,
+                    user_id=user_id,
                     priority=priority,
                 )
                 if catalog:
@@ -196,26 +240,35 @@ async def fetch_timetable_html(
     priority: int = 1,
     auto_relogin: bool = True,
     metric: Optional[object] = None,
+    expected_username: Optional[str] = None,
 ) -> str:
     """
-    Fetch the latest live timetable HTML from ERP using warm session pooling.
-    Guarantees 100% real-time data directly from ERP.
-    If session is missing or expired, transparently auto re-logs in and retries once.
+    Fetch the latest live timetable HTML from ERP using an isolated user session.
+    Guarantees 100% real-time data directly from ERP for the authenticated student.
+    If session is missing, expired, or fails identity verification, transparently re-logs in once.
     """
     # 1. If explicit cookies provided (e.g. friend lookup)
     if cookies is not None:
         return await _do_fetch_timetable(
-            cookies, csrf_token, user_id=user_id, priority=priority, metric=metric
+            cookies,
+            csrf_token,
+            user_id=user_id,
+            priority=priority,
+            metric=metric,
+            expected_username=expected_username,
         )
 
     if user_id is None:
         raise ValueError("user_id or cookies must be provided to fetch_timetable_html")
 
     uid = int(user_id)
+    import credentials
+    creds = credentials.load_user_credentials(uid)
+    expected = expected_username or (creds.get("username") if creds else None)
 
     # 2. Fast Path: Attempt 1-hop fetch with active in-memory / MongoDB session
-    session = load_session(user_id=uid)
-    if session and session.get("cookies"):
+    session = load_session(user_id=uid, expected_username=expected)
+    if session and isinstance(session.get("cookies"), dict) and session["cookies"].get("PHPSESSID"):
         try:
             html = await _do_fetch_timetable(
                 session["cookies"],
@@ -223,6 +276,7 @@ async def fetch_timetable_html(
                 user_id=uid,
                 priority=priority,
                 metric=metric,
+                expected_username=expected,
             )
             if metric and hasattr(metric, "is_warm"):
                 metric.is_warm = True
@@ -234,8 +288,6 @@ async def fetch_timetable_html(
     if not auto_relogin:
         raise RuntimeError("No active ERP session. Please log in using /login first.")
 
-    import credentials
-    creds = credentials.load_user_credentials(uid)
     if not creds or not creds.get("username") or not creds.get("password"):
         raise RuntimeError("No active ERP session or saved credentials. Please run /login first.")
 
@@ -257,6 +309,7 @@ async def fetch_timetable_html(
         user_id=uid,
         priority=priority,
         metric=metric,
+        expected_username=expected or creds.get("username"),
     )
 
 
@@ -275,13 +328,17 @@ async def warm_active_sessions() -> int:
 
     for uid in morning_users:
         try:
-            sess = load_session(user_id=uid)
             creds = credentials.load_user_credentials(uid)
             if not creds or not creds.get("username") or not creds.get("password"):
                 continue
 
+            sess = load_session(user_id=uid, expected_username=creds["username"])
             needs_warm = False
-            if not sess or not sess.get("cookies"):
+            if (
+                not sess
+                or not sess.get("cookies")
+                or not sess["cookies"].get("PHPSESSID")
+            ):
                 needs_warm = True
             else:
                 updated_at_str = sess.get("updated_at")

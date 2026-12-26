@@ -36,7 +36,7 @@ import credentials
 import security
 import storage
 from erp.session import perform_login, fetch_timetable_html, load_session, warm_active_sessions
-from erp.client import auto_login, reset_user_client
+from erp.client import auto_login, reset_user_client, verify_erp_student_identity
 from parser.timetable import (
     get_timetable_messages,
     _today_day_name,
@@ -281,7 +281,7 @@ async def _run_friend_login(update: Update, username: str, password: str) -> Non
             login_res = await auto_login(username, password)
             cookies = login_res["cookies"]
             csrf = login_res.get("csrf_token", "")
-            return await fetch_timetable_html(cookies=cookies, csrf_token=csrf)
+            return await fetch_timetable_html(cookies=cookies, csrf_token=csrf, expected_username=username)
 
         html = await workload_manager.submit_job(
             workload_manager.timetable_queue,
@@ -980,11 +980,12 @@ async def logout(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def _fetch_live_morning_timetable(uid: int, saved_creds: dict, metric=None) -> Optional[str]:
     """Fetch live timetable from ERP for morning alert (re-authenticating if session expired)."""
+    expected = saved_creds.get("username") if isinstance(saved_creds, dict) else None
     try:
-        return await fetch_timetable_html(user_id=uid, metric=metric)
+        return await fetch_timetable_html(user_id=uid, metric=metric, expected_username=expected)
     except Exception:
         await perform_login(saved_creds["username"], saved_creds["password"], user_id=uid, max_retries=3)
-        return await fetch_timetable_html(user_id=uid, metric=metric)
+        return await fetch_timetable_html(user_id=uid, metric=metric, expected_username=expected)
 
 
 async def _send_morning_timetable(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1004,7 +1005,7 @@ async def _send_morning_timetable(context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     today_str = datetime.now().strftime("%Y-%m-%d")
-    pending_jobs: list[tuple[int, asyncio.Task]] = []
+    pending_jobs: list[tuple[int, dict, asyncio.Task]] = []
     for chat_id in morning_uids:
         if storage.has_morning_alert_sent_today(chat_id, today_str):
             logger.info("Morning alert already sent today (%s) to %s, skipping.", today_str, chat_id)
@@ -1031,14 +1032,25 @@ async def _send_morning_timetable(context: ContextTypes.DEFAULT_TYPE) -> None:
                 saved,
             )
         )
-        pending_jobs.append((chat_id, task))
+        pending_jobs.append((chat_id, saved, task))
 
-    for chat_id, task in pending_jobs:
+    for chat_id, saved_creds, task in pending_jobs:
         html: Optional[str] = None
         try:
             html = await task
         except Exception as exc:
             logger.warning("Live morning ERP fetch failed for user %s: %s", chat_id, exc)
+
+        expected_user = saved_creds.get("username") if isinstance(saved_creds, dict) else None
+        if html and expected_user and not verify_erp_student_identity(html, expected_user):
+            logger.error(
+                "Blocked morning dispatch due to identity mismatch! chat_id=%s expected=%s",
+                chat_id,
+                expected_user,
+            )
+            storage.delete_user_session(chat_id)
+            reset_user_client(chat_id)
+            html = None
 
         if html:
             try:

@@ -6,8 +6,14 @@ from bs4 import BeautifulSoup
 import httpx
 
 import config
+import storage
 from credentials import load_user_credentials
-from erp.client import _get_headers, get_erp_client_for_user
+from erp.client import (
+    _get_headers,
+    get_erp_client_for_user,
+    reset_user_client,
+    verify_erp_student_identity,
+)
 from erp.session import _cookies_for_request, load_session, perform_login
 from security import backend_throttle
 
@@ -22,38 +28,62 @@ URL_GET_INTIME_JAX = f"{config.ERP_BASE_URL}/index.php?r=hostel%2Fhostel-student
 async def _get_authenticated_client(user_id: Optional[int] = None) -> Tuple[httpx.AsyncClient, dict, str, Optional[str]]:
     """
     Ensure active session exists and return (client, cookies, csrf_token, preloaded_html).
-    Uses pooled persistent connections and reuses the liveness verification response
-    to eliminate duplicate network requests.
+    Enforces per-user cookie isolation and student identity verification.
     """
-    sess = load_session(user_id=user_id)
+    creds = load_user_credentials(user_id) if user_id else None
+    expected_username = creds.get("username") if creds else None
+
+    sess = load_session(user_id=user_id, expected_username=expected_username)
     cookies = sess.get("cookies", {}) if sess else {}
     csrf_token = sess.get("csrf_token", "") if sess else ""
 
     headers = _get_headers()
     client = get_erp_client_for_user(user_id=user_id, timeout=30.0)
+    client.cookies.clear()
 
     req_cookies = _cookies_for_request(cookies) if cookies else {}
     preloaded_html: Optional[str] = None
+    needs_relogin = not bool(req_cookies.get("PHPSESSID"))
 
-    # Verify session liveness with outpass list check
-    test_resp = await client.get(URL_OUTPASS_LIST, cookies=req_cookies, headers=headers, follow_redirects=True)
-    if "site%2Flogin" in str(test_resp.url) or "site/login" in str(test_resp.url) or "LoginForm" in test_resp.text:
-        logger.info("Session expired, performing re-login for outpass module...")
-        creds = load_user_credentials(user_id) if user_id else None
+    if not needs_relogin:
+        # Verify session liveness and identity with outpass list check
+        test_resp = await client.get(URL_OUTPASS_LIST, cookies=req_cookies, headers=headers, follow_redirects=True)
+        is_login_page = (
+            "site%2Flogin" in str(test_resp.url)
+            or "site/login" in str(test_resp.url)
+            or "LoginForm" in test_resp.text
+        )
+        identity_ok = verify_erp_student_identity(test_resp.text, expected_username)
+        if is_login_page or not identity_ok:
+            if not identity_ok and user_id is not None:
+                logger.error("Outpass session identity mismatch for user %s; purging session.", user_id)
+                storage.delete_user_session(user_id)
+                reset_user_client(user_id)
+            needs_relogin = True
+        else:
+            preloaded_html = test_resp.text
+
+    if needs_relogin:
+        logger.info("Session missing/expired, performing fresh re-login for outpass module...")
         if not creds or not creds.get("username") or not creds.get("password"):
             raise RuntimeError("No active ERP session or stored credentials. Please log in with /login first.")
 
+        if user_id is not None:
+            reset_user_client(user_id)
         login_res = await perform_login(creds["username"], creds["password"], user_id=user_id)
         cookies = login_res["cookies"]
         csrf_token = login_res["csrf_token"]
         req_cookies = _cookies_for_request(cookies)
 
-        # Fetch outpass list once with the newly authenticated session
+        client = get_erp_client_for_user(user_id=user_id, timeout=30.0)
+        client.cookies.clear()
         fresh_resp = await client.get(URL_OUTPASS_LIST, cookies=req_cookies, headers=headers, follow_redirects=True)
+        if expected_username and not verify_erp_student_identity(fresh_resp.text, expected_username):
+            if user_id is not None:
+                storage.delete_user_session(user_id)
+                reset_user_client(user_id)
+            raise RuntimeError("ERP outpass session identity mismatch.")
         preloaded_html = fresh_resp.text
-    else:
-        # Re-use the already fetched HTML directly — zero extra network round-trip!
-        preloaded_html = test_resp.text
 
     return client, req_cookies, csrf_token, preloaded_html
 
